@@ -397,6 +397,29 @@ menu back. What changed:
 
 Version 0.9.1; 50 tests pass; tsc clean.
 
+## 0.9.2 — the first run on 0.9.1 (23 Dec, "not happy with colors")
+
+0.9.1 worked for the menu: the Editor finished with `end_turn` on its first
+pass, 0 nudges, no A/B/C menu (editor.log 02:53:36). Two new gaps:
+
+1. The Reviewer names 6 problems, so the fix pass runs — and it answered
+   "Fixing the review items: leftover scrims, the wrong contrast note, …"
+   with no tool call. `looks_like_an_announcement` only knew "now …",
+   "let me …", "running …"; a gerund opener like "Fixing …" was taken as
+   the final answer, so no nudge fired, the fix pass changed 0 files and
+   the review's items stayed unfixed.
+   Fix: the announcement list now has the present-participle openers
+   ("fixing ", "updating ", "adding ", "applying ", "swapping ",
+   "changing ", "removing ", "replacing ", "adjusting ", "tidying ",
+   "rewriting ", "reworking ", "patching ", "cleaning ", "checking ",
+   "reviewing ", "correcting ", "finishing ", "setting ", "making ",
+   "editing ", "reading ", "looking ").
+2. The fix pass replaced the turn's final message even when it changed
+   nothing. Now `editor.summary` takes the fix pass's message only when
+   `fix.diffs` is not empty; otherwise the Editor's own message stands.
+
+Version 0.9.2; 51 tests pass; tsc clean.
+
 ## Next steps
 
 1. In the app: run the CRM-style prompt with Free PI AI active. Expect all

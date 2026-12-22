@@ -465,8 +465,12 @@ async fn run_pipeline(
                             if fix.diffs.len() == 1 { "" } else { "s" }
                         )),
                     );
+                    let fixed = !fix.diffs.is_empty();
                     editor.diffs.extend(fix.diffs);
-                    if !fix.summary.trim().is_empty() {
+                    // The fix pass speaks for the turn only when it changed
+                    // something; a pass that found nothing to fix keeps the
+                    // Editor's own final message.
+                    if fixed && !fix.summary.trim().is_empty() {
                         editor.summary = fix.summary;
                     }
                     editor.provider = fix.provider;
@@ -1830,6 +1834,12 @@ fn looks_like_an_announcement(text: &str) -> bool {
     let phrases = [
         "now ", "now,", "next", "let me", "let's ", "i'll ", "i will ", "time to ",
         "running ", "writing ", "creating ", "building ", "starting ", "moving on",
+        // "Fixing the review items: …" — a reply that says what it is about
+        // to do and stops without a tool call.
+        "fixing ", "updating ", "adding ", "applying ", "swapping ", "changing ",
+        "removing ", "replacing ", "adjusting ", "tidying ", "rewriting ", "reworking ",
+        "patching ", "cleaning ", "checking ", "reviewing ", "correcting ", "finishing ",
+        "setting ", "making ", "editing ", "reading ", "looking ",
     ];
     let last_line = trimmed
         .rsplit('\n')
@@ -2825,6 +2835,17 @@ mod tests {
         assert!(!needs_push(
             "Created index.html, styles.css and app.js, and checked them with node --check."
         ));
+    }
+
+    #[test]
+    fn a_fix_pass_that_only_announces_is_not_the_final_answer() {
+        assert!(needs_push(
+            "Fixing the review items: leftover scrims, the wrong contrast note, a single \
+temperature for the ground and backdrop, and the misleading token name."
+        ));
+        assert!(needs_push("Updating the CSS tokens now."));
+        assert!(needs_push("Removing the leftover blue-black scrims and re-checking the build."));
+        assert!(!needs_push("Fixed the scrims, the contrast note and the token name."));
     }
 
     #[test]
