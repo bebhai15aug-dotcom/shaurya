@@ -3,7 +3,7 @@
 The 01:00 run ("so build it now what are you waiting for") finished without a
 single nudge: 26 tool calls, 7 files, `end_turn` with `final_message`, tests
 16 passed / 78 assertions, headless Chrome checks, Reviewer "Met in
-substance". Nunataks left from the sessions, in order:
+substance". What is still left from the sessions, in order:
 
 ## P0 — still breaks a real session
 
