@@ -33,12 +33,9 @@ const MAX_TODO_NUDGES: usize = 3;
 /// Batching guidance, added for the models where it helps (DeepSeek flash).
 const BATCHING_GUIDANCE: &str = "# Work in batches\n\nMake every tool call that does not need another call's result in the same response.\n- Search: send every search_code and glob you can think of together.\n- Read: read every file that looks relevant in one read_files call.\n- Edit: make all the edits you already know in one response.\n- Check: run the check in the same response as your last edits, as one command.";
 
-/// The reminder sent when the Editor stops without a tool call.
-const NUDGE_PROMPT: &str = "<system_reminder>You stopped without calling a tool. To finish, call \
-end_turn with your final message. If any of the request is still undone — or you asked the user \
-to confirm or pick something you can decide yourself — pick the obvious default, say what you \
-chose in one line, and call the tools now. Do not end with a question or an A, B, C menu. If the \
-work is done, call end_turn with the final message and no question.</system_reminder>";
+/// How many nudges may follow each other in one turn when the Editor keeps
+/// stopping without tool calls.
+const MAX_NUDGES: usize = 6;
 /// Char budgets for chat memory. One token is about four characters.
 const MAX_HISTORY_CHARS: usize = 48_000;
 const RECENT_HISTORY_CHARS: usize = 16_000;
@@ -1071,11 +1068,11 @@ reply_chars={count} tail={tail:?}",
             // the user something, offers an A/B/C menu or only announces the
             // next step, nudge the model to pick the obvious default and keep
             // going (or to call end_turn with the final message).
-            if !read_only && nudges < 3 && needs_push(&summary) {
+            if !read_only && nudges < MAX_NUDGES && needs_push(&summary) {
                 nudges += 1;
                 eprintln!("[editor] nudge sent");
                 editor_log(state, &format!("nudge sent ({nudges})"));
-                messages.push(ChatMessage::user(NUDGE_PROMPT));
+                messages.push(ChatMessage::user(editor_nudge(nudges, &diffs)));
                 continue;
             }
             finished = true;
@@ -1134,7 +1131,7 @@ reply_chars={count} tail={tail:?}",
                 if !plan_mode
                     && text.trim().is_empty()
                     && !had_text
-                    && nudges < 3
+                    && nudges < MAX_NUDGES
                     && needs_push(&summary)
                 {
                     nudges += 1;
@@ -1145,7 +1142,7 @@ reply_chars={count} tail={tail:?}",
                         "end_turn needs the final message in `message`. Nothing was said yet."
                             .to_string(),
                     ));
-                    messages.push(ChatMessage::user(NUDGE_PROMPT));
+                    messages.push(ChatMessage::user(editor_nudge(nudges, &diffs)));
                     index += 1;
                     continue;
                 }
@@ -1461,6 +1458,43 @@ fn editor_log(state: &AppState, line: &str) {
         let stamp = chrono::Local::now().format("%m-%d %H:%M:%S");
         let _ = writeln!(file, "[{stamp}] {line}");
     }
+}
+
+/// The reminder when the Editor stops without a tool call. A reply that
+/// already changed files but stopped mid-build says so, and after a text-only
+/// answer to a nudge it says the tool calls must be in this message.
+fn editor_nudge(nudges_sent: usize, diffs: &[DiffInfo]) -> String {
+    let mut text = String::from("<system_reminder>You stopped without calling a tool. ");
+    if !diffs.is_empty() {
+        let mut files: Vec<&str> = Vec::new();
+        for diff in diffs.iter().rev() {
+            if !files.contains(&diff.path.as_str()) {
+                files.push(diff.path.as_str());
+            }
+            if files.len() >= 6 {
+                break;
+            }
+        }
+        text.push_str(&format!(
+            "You already changed {} file{} ({}). A half-finished change is worse than none. ",
+            diffs.len(),
+            if diffs.len() == 1 { "" } else { "s" },
+            files.join(", ")
+        ));
+    }
+    if nudges_sent > 1 {
+        text.push_str(
+            "Your last reply had no tool call. The tool calls must be in THIS message. ",
+        );
+    }
+    text.push_str(
+        "If the request is not finished, or you asked the user to pick something you can decide \
+yourself, pick the obvious default, say what you chose in one line, and put the tool calls in \
+THIS SAME message — a text-only reply stops the turn again. Do not end with a question or an A, \
+B, C menu. Only when the work is done and checked, call end_turn with the final message and no \
+question.</system_reminder>",
+    );
+    text
 }
 
 /// The message that continues a half-finished reply, one per kind.
@@ -2547,6 +2581,25 @@ mod tests {
         assert!(text.ends_with(
             "Steps left this turn: 399. Finish the most important work first, then call end_turn with the final message."
         ));
+    }
+
+    #[test]
+    fn nudges_name_the_half_done_files() {
+        let diff = |path: &str| DiffInfo {
+            path: path.to_string(),
+            diff: String::new(),
+            added: 1,
+            removed: 0,
+            before: String::new(),
+            after: String::new(),
+        };
+        let first = editor_nudge(1, &[]);
+        assert!(first.contains("THIS SAME message"));
+        assert!(!first.contains("Your last reply had no tool call"));
+        let again = editor_nudge(2, &[diff("a.blade.php"), diff("b.blade.php")]);
+        assert!(again.contains("Your last reply had no tool call"));
+        assert!(again.contains("You already changed 2 files"));
+        assert!(again.contains("a.blade.php"));
     }
 
     #[test]

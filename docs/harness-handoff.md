@@ -319,6 +319,24 @@ yet (`node tools/release/build.mjs` again, then copy to `/Applications`).
   `text`, `reply`, `content` (then `__raw`).
 - Version 0.8.1; 44 tests pass.
 
+## 0.8.2 — the chat run after 0.8.1 (23 Dec ~00:50)
+
+`editor.log` from the photo booth run at 00:50 showed exactly what happened:
+
+- stop #1 (A/B/C "Which one should I build?") -> nudge 1
+- stop #2 ("Building it: ..." — an announcement, no tool call) -> nudge 2
+- 13 edits, then stop #3 (A/B/C "Which one should the button do?") -> nudge 3
+- stop #4 (A/B/C again, mid-build, CTAs left dead) -> nudges 3/3, turn ended
+
+So the nudges fire, the model answers them with text again, and the 3-nudge
+cap ran out mid-build. Fixes in 0.8.2:
+
+- `MAX_NUDGES` 3 -> 6 (`editor_nudge(nudges_sent, diffs)`): the reminder names
+  the files already changed and says a half-finished change is worse than
+  none; after a text-only answer it says the tool calls must be in THIS
+  message; "a text-only reply stops the turn again".
+- `editor.log` stays the place to look; 45 tests pass.
+
 ## Next steps
 
 1. In the app: run the CRM-style prompt with Free PI AI active. Expect all

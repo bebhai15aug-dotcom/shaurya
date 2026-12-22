@@ -411,7 +411,9 @@ inside the tags) and `freepi_*` notes are handled: the tool call runs, the note
 is shown as a plan. The turn ends when the Editor calls `end_turn` with the
 final message. When it stops without a tool call and its reply asks a question,
 offers options (A, B, C) or only announces the next step, it is nudged (up to
-three times) to pick the obvious default and keep going, or to call `end_turn`.
+six times) to pick the obvious default and keep going, or to call `end_turn`.
+The nudge names the files already changed in the turn, and after a text-only
+reply it says the tool calls must be in the same message.
 Small decisions — a local admin login, the default panel setup, placeholder
 data, file names — are the editor's to make; `ask_user` is for what only the
 user knows. A reply that ends after reasoning only, hits the output limit, or
