@@ -13,6 +13,8 @@ account. The agent runs in Rust on your own API keys, and it reads and edits onl
 project folder you choose. See [`docs/design.md`](docs/design.md) for the interface
 reference study and design rules.
 
+**Download:** [Shaurya.dmg](https://github.com/bebhai15aug-dotcom/shaurya/releases/latest/download/Shaurya.dmg) — the app checks for updates from the latest GitHub release each time it starts.
+
 ---
 
 ## Requirements
