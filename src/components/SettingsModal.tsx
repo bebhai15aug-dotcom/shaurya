@@ -148,6 +148,7 @@ function emptySettings(): Settings {
     providers: [],
     active_provider: "",
     temperature: 0.2,
+    reasoning_effort: "",
     preferred_provider: "primary",
     update_url: "",
     download_url: "",
@@ -172,6 +173,7 @@ function seedFrom(settings: SettingsView): Settings {
     providers,
     active_provider: settings.active_provider || providers[0]?.id || "",
     temperature: settings.temperature,
+    reasoning_effort: settings.reasoning_effort ?? "",
     preferred_provider: settings.preferred_provider,
     update_url: settings.update_url ?? "",
     download_url: settings.download_url ?? "",
@@ -366,6 +368,12 @@ function ProviderCard({
           onToggleVisible={onToggleVisible}
         />
       </div>
+      {provider.base_url.includes("freepi.ai") && (
+        <p className="mt-2 rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12px] leading-relaxed text-muted">
+          Free PI AI is ad-supported. It adds a “Sponsored” line to some replies; Shaurya takes
+          that line out of the message and shows it in its own banner.
+        </p>
+      )}
     </div>
   );
 }
@@ -965,6 +973,34 @@ export function SettingsModal({
         </div>
         <p className="mt-2 text-[12px] leading-relaxed text-muted">
           Lower is more precise. Higher is more creative. 0.2 is a good default for code.
+        </p>
+      </div>
+
+      <div className="mt-3 rounded-[12px] border border-line bg-panel p-4 shadow-card">
+        <div className="flex items-center gap-3">
+          <label htmlFor="setting-reasoning-effort" className="text-[13px] font-medium text-ink">
+            Reasoning effort
+          </label>
+          <select
+            id="setting-reasoning-effort"
+            value={draft.reasoning_effort}
+            onChange={(event) =>
+              setDraft((current) => ({
+                ...current,
+                reasoning_effort: event.target.value,
+              }))
+            }
+            className="focus-ring ml-auto h-8 rounded-lg border border-line bg-panel px-2 text-[12.5px] text-ink"
+          >
+            <option value="">Auto</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+          </select>
+        </div>
+        <p className="mt-2 text-[12px] leading-relaxed text-muted">
+          How long a reasoning model may think. Sent to OpenAI o-series and GPT-5 models, and to
+          OpenRouter. Other models ignore it.
         </p>
       </div>
 

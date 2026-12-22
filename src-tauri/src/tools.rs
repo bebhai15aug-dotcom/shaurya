@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use regex::RegexBuilder;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -13,6 +14,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use walkdir::WalkDir;
+
+use crate::llm_client::ImagePart;
 
 const IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -109,6 +112,8 @@ pub struct ToolOutcome {
     pub ok: bool,
     pub output: String,
     pub diff: Option<DiffInfo>,
+    /// Images read from the project for a model that can look at images.
+    pub images: Vec<ImagePart>,
     change: Option<FileChange>,
 }
 
@@ -118,6 +123,17 @@ impl ToolOutcome {
             ok: true,
             output: output.into(),
             diff: None,
+            images: Vec::new(),
+            change: None,
+        }
+    }
+
+    fn ok_with_images(output: impl Into<String>, images: Vec<ImagePart>) -> Self {
+        Self {
+            ok: true,
+            output: output.into(),
+            diff: None,
+            images,
             change: None,
         }
     }
@@ -127,6 +143,7 @@ impl ToolOutcome {
             ok: false,
             output: output.into(),
             diff: None,
+            images: Vec::new(),
             change: None,
         }
     }
@@ -574,7 +591,7 @@ pub fn definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "read_files",
-                "description": "Read several text files in one call, with line numbers. Each item is a path, or an object with path, offset and limit. Use this instead of calling read_file many times.",
+                "description": "Read several files in one call, with line numbers. Each item is a path, or an object with path, offset and limit. Image files (png, jpg, jpeg, gif, webp) are attached for a model that can see images. Use this instead of calling read_file many times.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -667,6 +684,46 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "ask_user",
+                "description": "Ask the user a short question and wait for the answer in this same turn. Use it only when you are truly blocked by something only the user knows or must decide; otherwise pick a sensible option yourself and carry on. Give each question two to four short options when you can; the user may also type an answer or skip.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "questions": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "question": { "type": "string", "description": "The question, one line." },
+                                    "header": { "type": "string", "description": "Short label, two or three words." },
+                                    "options": { "type": "array", "items": { "type": "string" }, "description": "Short choices. Leave empty for a free-text answer." },
+                                    "multi_select": { "type": "boolean", "description": "True when more than one option can be picked." }
+                                },
+                                "required": ["question"]
+                            }
+                        }
+                    },
+                    "required": ["questions"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "end_turn",
+                "description": "Finish this turn with the final message for the user. Call it only when the work is done, checked, and nothing else is needed from you.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "message": { "type": "string", "description": "The final message. It must stand alone: start with what changed, say what you checked and what you could not check." }
+                    },
+                    "required": ["message"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "run_terminal_command",
                 "description": "Run one shell command in the project folder and return its output. Use it for builds, typechecks, tests and project scripts. Use BACKGROUND for servers and long jobs.",
                 "parameters": {
@@ -697,6 +754,7 @@ pub fn read_only_definitions() -> Vec<Value> {
                     | Some("list_directory")
                     | Some("read_tool_output")
                     | Some("write_todos")
+                    | Some("end_turn")
             )
         })
         .collect()
@@ -751,6 +809,7 @@ pub async fn execute(
         ok: outcome.ok,
         output,
         diff: outcome.diff,
+        images: outcome.images,
         change: None,
     }
 }
@@ -843,6 +902,52 @@ fn read_file_text(
     Ok(out)
 }
 
+fn is_image_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+}
+
+/// Read an image file as an image part, with a short note for the chat text.
+fn read_image_file(root: &Path, raw_path: &str) -> Result<(String, ImagePart), String> {
+    let full = safe_path(root, raw_path).map_err(|error| format!("{error}"))?;
+    if !full.exists() {
+        return Err(format!("File not found: {raw_path}"));
+    }
+    let media_type = match full
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return Err(format!("`{raw_path}` is not an image file.")),
+    };
+    let bytes = fs::read(&full).map_err(|error| format!("Could not read {raw_path}: {error}"))?;
+    if bytes.len() > 4_000_000 {
+        return Err(format!(
+            "`{raw_path}` is larger than 4 MB. Use a smaller image."
+        ));
+    }
+    let note = format!(
+        "<file path=\"{raw_path}\" kind=\"image\" media_type=\"{media_type}\" bytes=\"{}\">\n(image attached)\n</file>",
+        bytes.len()
+    );
+    Ok((
+        note,
+        ImagePart {
+            media_type: media_type.to_string(),
+            data: STANDARD.encode(&bytes),
+            name: raw_path.to_string(),
+        },
+    ))
+}
+
 fn tool_read_file(root: &Path, args: &Value) -> ToolOutcome {
     let Some(raw_path) = args.get("path").and_then(|value| value.as_str()) else {
         return ToolOutcome::error("read_file needs a `path`.");
@@ -857,6 +962,12 @@ fn tool_read_file(root: &Path, args: &Value) -> ToolOutcome {
         .and_then(|value| value.as_u64())
         .unwrap_or(400)
         .min(2000) as usize;
+    if is_image_path(raw_path) {
+        return match read_image_file(root, raw_path) {
+            Ok((note, image)) => ToolOutcome::ok_with_images(note, vec![image]),
+            Err(error) => ToolOutcome::error(error),
+        };
+    }
     match read_file_text(root, raw_path, offset, limit) {
         Ok(text) => ToolOutcome::ok(text),
         Err(error) => ToolOutcome::error(error),
@@ -871,6 +982,7 @@ fn tool_read_files(root: &Path, args: &Value) -> ToolOutcome {
         return ToolOutcome::error("read_files needs at least one file.");
     }
     let mut out = String::new();
+    let mut images: Vec<ImagePart> = Vec::new();
     for item in items.iter().take(24) {
         let (raw_path, offset, limit) = match item {
             Value::String(path) => (path.clone(), 1usize, 400usize),
@@ -897,6 +1009,21 @@ fn tool_read_files(root: &Path, args: &Value) -> ToolOutcome {
         if raw_path.trim().is_empty() {
             continue;
         }
+        if is_image_path(&raw_path) {
+            match read_image_file(root, &raw_path) {
+                Ok((note, image)) => {
+                    out.push_str(&note);
+                    out.push('\n');
+                    images.push(image);
+                }
+                Err(error) => {
+                    out.push_str(&format!(
+                        "<file path=\"{raw_path}\">\n{error}\n</file>\n"
+                    ));
+                }
+            }
+            continue;
+        }
         match read_file_text(root, &raw_path, offset, limit) {
             Ok(text) => {
                 out.push_str(&text);
@@ -912,10 +1039,14 @@ fn tool_read_files(root: &Path, args: &Value) -> ToolOutcome {
             break;
         }
     }
-    if out.trim().is_empty() {
+    if out.trim().is_empty() && images.is_empty() {
         return ToolOutcome::error("read_files found no paths to read.");
     }
-    ToolOutcome::ok(out.trim_end().to_string())
+    if images.is_empty() {
+        ToolOutcome::ok(out.trim_end().to_string())
+    } else {
+        ToolOutcome::ok_with_images(out.trim_end().to_string(), images)
+    }
 }
 
 fn glob_regex(pattern: &str) -> Option<regex::Regex> {
@@ -1306,6 +1437,7 @@ async fn tool_edit_file(root: &Path, args: &Value) -> ToolOutcome {
             if replaced == 1 { "" } else { "es" }
         ),
         diff: Some(build_diff(&relative, &before, &after)),
+        images: Vec::new(),
         change: Some(FileChange {
             path: relative,
             before: Some(before),
@@ -1399,6 +1531,7 @@ async fn tool_write_file(root: &Path, args: &Value) -> ToolOutcome {
             content.lines().count()
         ),
         diff: Some(diff),
+        images: Vec::new(),
         change: Some(FileChange {
             path: relative,
             before,
@@ -1825,6 +1958,26 @@ mod glob_and_fuzzy_tests {
         let any = glob_regex("**/*.css").expect("pattern");
         assert!(any.is_match("styles.css"));
         assert!(any.is_match("src/styles.css"));
+    }
+
+    #[test]
+    fn reads_an_image_file_as_an_image_part() {
+        let root = std::env::temp_dir().join(format!(
+            "shaurya-image-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52,
+        ];
+        std::fs::write(root.join("shot.png"), png).unwrap();
+        let outcome = tool_read_files(&root, &json!({ "files": ["shot.png"] }));
+        assert!(outcome.ok, "{}", outcome.output);
+        assert_eq!(outcome.images.len(), 1);
+        assert_eq!(outcome.images[0].media_type, "image/png");
+        assert!(outcome.output.contains("kind=\"image\""));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

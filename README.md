@@ -370,8 +370,8 @@ Parallel sessions each run their own pipeline with their own root folder.
 | Tool | Purpose |
 | --- | --- |
 | `list_files` | List files in the project |
-| `read_file` | Read a file with line numbers |
-| `read_files` | Read several files in one call |
+| `read_file` | Read a file with line numbers, or attach an image file |
+| `read_files` | Read several files in one call; images are attached for a model that can see them |
 | `search_code` | Find text or a regex, with path and line |
 | `glob` | Find paths by name pattern |
 | `list_directory` | List one folder |
@@ -380,17 +380,39 @@ Parallel sessions each run their own pipeline with their own root folder.
 | `run_terminal_command` | Run one shell command (`SYNC` or `BACKGROUND`) in the project folder |
 | `write_todos` | Record a short to-do list for a multi-step task |
 | `read_tool_output` | Read more lines of a long tool result |
+| `ask_user` | Ask the user a question in the same turn and wait for the answer |
 | `spawn_subagent` | Give a read-only task to a fresh subagent and get a short report |
 | `create_artifact` | Write a report, chart or page to `shaurya-artifacts/` |
 
 A turn keeps its context: after a long run the older steps are compacted into
 notes, and the newest steps stay word for word. On a small project (40 files or
 fewer) the Context Finder step is skipped, and the Diff Reviewer runs only when
-files changed. The Editor stops after 160 steps.
+files changed. The Planner may read files with the read-only tools before it
+writes the plan. The Editor stops after 160 steps; near the limit it is told
+how many steps are left. Project rules are read from `SHAURYA.md`, `AGENTS.md`,
+`CLAUDE.md` or `.knowledge.md` in the project folder.
 
-Thinking text from reasoning models is kept and sent back with the next step.
-`<think>` blocks, raw DSML tool calls (some gateways send them as text) and
-`freepi_*` notes are handled: the tool call runs, the note is shown as a plan.
+Thinking text from reasoning models is kept, sent back with the next step, and
+shown in a collapsible Thinking block under the reply. `<think>` blocks, raw
+DSML tool calls (some gateways send them as text, also with zero-width spaces
+inside the tags) and `freepi_*` notes are handled: the tool call runs, the note
+is shown as a plan. The turn ends when the Editor calls `end_turn` with the
+final message. When it stops without a tool call and its reply asks a question,
+offers options (A, B, C) or only announces the next step, it is nudged (up to
+three times) to pick the obvious default and keep going, or to call `end_turn`.
+Small decisions — a local admin login, the default panel setup, placeholder
+data, file names — are the editor's to make; `ask_user` is for what only the
+user knows. An ad line a gateway added (`**Sponsored:** …`) is taken out of
+the reply and shown in its own banner under the message. An empty reply or the
+gateway's canned "I could not produce a reply" text is retried up to two times
+— to the next provider with the same model when there is one — instead of
+ending the turn. In the chat, a file's diff stays folded behind View / Open,
+so the conversation stays text.
+
+Settings → General has a Reasoning effort choice (Auto, Low, Medium, High). It
+is sent to OpenAI reasoning models (o-series, GPT-5 and later) and OpenRouter.
+Anthropic requests mark the system prompt, the last tool and the newest
+message for prompt caching.
 
 All paths are checked against the project root. The agent cannot touch files outside it.
 

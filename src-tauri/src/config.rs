@@ -49,6 +49,8 @@ pub struct Settings {
     pub providers: Vec<ProviderConfig>,
     pub active_provider: String,
     pub temperature: f64,
+    /// "", "low", "medium" or "high". Sent to models that take it.
+    pub reasoning_effort: String,
     pub preferred_provider: String,
     /// Link to the latest.json file of the latest release. Empty means no source.
     pub update_url: String,
@@ -68,6 +70,7 @@ impl Default for Settings {
             providers: Vec::new(),
             active_provider: String::new(),
             temperature: 0.2,
+            reasoning_effort: String::new(),
             preferred_provider: "primary".to_string(),
             update_url: DEFAULT_UPDATE_URL.to_string(),
             download_url: DEFAULT_DOWNLOAD_URL.to_string(),
@@ -92,6 +95,12 @@ impl Settings {
             self.temperature.clamp(0.0, 1.5)
         } else {
             0.2
+        };
+        self.reasoning_effort = match self.reasoning_effort.trim().to_lowercase().as_str() {
+            "low" => "low".to_string(),
+            "medium" => "medium".to_string(),
+            "high" => "high".to_string(),
+            _ => String::new(),
         };
         self.preferred_provider = if self.preferred_provider.trim() == "fallback" {
             "fallback".to_string()
@@ -249,4 +258,27 @@ pub fn save(dir: &Path, settings: &Settings) -> io::Result<()> {
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_only_known_reasoning_effort_values() {
+        let high = Settings {
+            reasoning_effort: " HIGH ".into(),
+            ..Settings::default()
+        }
+        .normalized();
+        assert_eq!(high.reasoning_effort, "high");
+        let odd = Settings {
+            reasoning_effort: "extreme".into(),
+            ..Settings::default()
+        }
+        .normalized();
+        assert_eq!(odd.reasoning_effort, "");
+        let empty = Settings::default().normalized();
+        assert_eq!(empty.reasoning_effort, "");
+    }
 }

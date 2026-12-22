@@ -62,6 +62,11 @@ interface ChatPaneProps {
   onRemoveAttachment: (path: string) => void;
   onOpenDiff: (diff: DiffInfo, runId: string) => void;
   onOpenArtifact: (path: string) => void;
+  onAnswerQuestion: (
+    runId: string,
+    item: Extract<ChatItem, { kind: "question" }>,
+    answers: string[][],
+  ) => void;
   onSend: (prompt: string) => Promise<void>;
   onQueue: (prompt: string) => void;
   onSendNow: (prompt: string) => void;
@@ -111,6 +116,8 @@ function toolGlyph(name: string) {
       return <FileText className={className} />;
     case "spawn_subagent":
       return <Sparkles className={className} />;
+    case "ask_user":
+      return <MessageSquare className={className} />;
     default:
       return <Wrench className={className} />;
   }
@@ -246,16 +253,143 @@ function ToolItemView({
   );
 }
 
+function QuestionCard({
+  item,
+  onAnswer,
+}: {
+  item: Extract<ChatItem, { kind: "question" }>;
+  onAnswer: (answers: string[][]) => void;
+}) {
+  const [picked, setPicked] = useState<string[][]>(() => item.questions.map(() => []));
+  const [custom, setCustom] = useState<string[]>(() => item.questions.map(() => ""));
+  const done = !item.pending;
+
+  const toggle = (questionIndex: number, option: string, multiple: boolean) => {
+    if (done) return;
+    setPicked((previous) =>
+      previous.map((list, index) => {
+        if (index !== questionIndex) return list;
+        if (multiple) {
+          return list.includes(option)
+            ? list.filter((value) => value !== option)
+            : [...list, option];
+        }
+        return list.includes(option) ? [] : [option];
+      }),
+    );
+  };
+
+  const submit = () => {
+    if (done) return;
+    onAnswer(
+      item.questions.map((_, index) => {
+        const list = [...(picked[index] ?? [])];
+        const text = (custom[index] ?? "").trim();
+        if (text) list.push(text);
+        return list;
+      }),
+    );
+  };
+
+  return (
+    <div className="rounded-[10px] border border-accent/25 bg-accent/[0.04] px-3.5 py-3">
+      <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-faint">
+        <MessageSquare className="h-3 w-3 text-accent/70" />
+        Question
+      </div>
+      <div className="space-y-3">
+        {item.questions.map((question, index) => (
+          <div key={index}>
+            <div className="text-[12.5px] font-medium leading-relaxed text-ink">
+              {question.header ? (
+                <span className="mr-1.5 text-faint">{question.header}</span>
+              ) : null}
+              {question.question}
+            </div>
+            {done ? (
+              <div className="mt-1 text-[12px] text-muted">
+                {item.skipped
+                  ? "Skipped."
+                  : item.answers?.[index]?.length
+                    ? item.answers[index].join(", ")
+                    : "No answer."}
+              </div>
+            ) : (
+              <>
+                {(question.options ?? []).length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {(question.options ?? []).map((option) => {
+                      const active = (picked[index] ?? []).includes(option);
+                      return (
+                        <button
+                          key={option}
+                          type="button"
+                          onClick={() => toggle(index, option, Boolean(question.multi_select))}
+                          className={`focus-ring rounded-lg border px-2.5 py-1 text-[12px] transition ${
+                            active
+                              ? "border-accent/40 bg-accent/10 text-ink"
+                              : "border-line text-muted hover:border-lineStrong hover:text-ink"
+                          }`}
+                        >
+                          {option}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <input
+                  value={custom[index] ?? ""}
+                  onChange={(event) =>
+                    setCustom((previous) =>
+                      previous.map((value, at) => (at === index ? event.target.value : value)),
+                    )
+                  }
+                  placeholder="Or type your answer…"
+                  className="mt-1.5 w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-faint focus:border-lineStrong"
+                />
+              </>
+            )}
+          </div>
+        ))}
+      </div>
+      {!done && (
+        <div className="mt-2.5 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={submit}
+            className="focus-ring rounded-lg bg-accent px-2.5 py-1 text-[12px] font-medium text-white transition hover:bg-accentHover"
+          >
+            Send answer
+          </button>
+          <button
+            type="button"
+            onClick={() => onAnswer(item.questions.map(() => []))}
+            className="focus-ring rounded-lg border border-line px-2.5 py-1 text-[12px] text-muted transition hover:border-lineStrong hover:text-ink"
+          >
+            Skip
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ItemView({
   item,
   runId,
   onOpenDiff,
   onOpenArtifact,
+  onAnswerQuestion,
 }: {
   item: ChatItem;
   runId: string;
   onOpenDiff: (diff: DiffInfo, runId: string) => void;
   onOpenArtifact: (path: string) => void;
+  onAnswerQuestion: (
+    runId: string,
+    item: Extract<ChatItem, { kind: "question" }>,
+    answers: string[][],
+  ) => void;
 }) {
   switch (item.kind) {
     case "step":
@@ -266,6 +400,19 @@ function ItemView({
         <div className="selectable py-0.5 text-[13px] leading-[1.72] text-body">
           <Markdown text={item.content} />
         </div>
+      );
+    case "reasoning":
+      if (!item.content.trim()) return null;
+      return (
+        <details className="group rounded-[10px] border border-line bg-panel/70 px-3 py-2">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[11px] font-medium text-faint">
+            <ChevronRight className="h-3 w-3 transition group-open:rotate-90" />
+            Thinking
+          </summary>
+          <div className="selectable mt-2 max-h-64 overflow-auto whitespace-pre-wrap text-[12px] leading-relaxed text-faint">
+            {item.content}
+          </div>
+        </details>
       );
     case "plan":
       return (
@@ -344,6 +491,25 @@ function ItemView({
           {item.text}
         </div>
       );
+    case "sponsored":
+      return (
+        <div className="rounded-[10px] border border-line bg-panel px-3.5 py-2.5">
+          <div className="mb-1 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.1em] text-faint">
+            <Sparkles className="h-3 w-3 text-accent/70" />
+            Sponsored
+          </div>
+          <div className="selectable text-[12px] leading-relaxed text-muted">
+            <Markdown text={item.text} />
+          </div>
+        </div>
+      );
+    case "question":
+      return (
+        <QuestionCard
+          item={item}
+          onAnswer={(answers) => onAnswerQuestion(runId, item, answers)}
+        />
+      );
     case "tool":
       return <ToolItemView item={item} runId={runId} onOpenDiff={onOpenDiff} />;
     default:
@@ -356,11 +522,17 @@ function RunView({
   onUndo,
   onOpenDiff,
   onOpenArtifact,
+  onAnswerQuestion,
 }: {
   run: Run;
   onUndo: (run: Run) => void;
   onOpenDiff: (diff: DiffInfo, runId: string) => void;
   onOpenArtifact: (path: string) => void;
+  onAnswerQuestion: (
+    runId: string,
+    item: Extract<ChatItem, { kind: "question" }>,
+    answers: string[][],
+  ) => void;
 }) {
   return (
     <div className="fade-up mb-8 space-y-2">
@@ -377,6 +549,7 @@ function RunView({
           runId={run.id}
           onOpenDiff={onOpenDiff}
           onOpenArtifact={onOpenArtifact}
+          onAnswerQuestion={onAnswerQuestion}
         />
       ))}
 
@@ -493,6 +666,7 @@ export function ChatPane({
   onRemoveAttachment,
   onOpenDiff,
   onOpenArtifact,
+  onAnswerQuestion,
   onSend,
   onQueue,
   onSendNow,
@@ -1103,6 +1277,7 @@ export function ChatPane({
               onUndo={onUndo}
               onOpenDiff={onOpenDiff}
               onOpenArtifact={onOpenArtifact}
+              onAnswerQuestion={onAnswerQuestion}
             />
           ))}
           <div className="h-1" />

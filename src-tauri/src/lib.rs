@@ -1,20 +1,20 @@
-mod artifacts;
-mod attachments;
-mod browser;
-mod cloud;
-mod config;
-mod git;
-mod hooks;
-mod license;
-mod llm_client;
-mod mcp;
-mod orchestrator;
-mod projects;
-mod pty;
-mod sessions;
-mod skills;
-mod tools;
-mod update;
+pub mod artifacts;
+pub mod attachments;
+pub mod browser;
+pub mod cloud;
+pub mod config;
+pub mod git;
+pub mod hooks;
+pub mod license;
+pub mod llm_client;
+pub mod mcp;
+pub mod orchestrator;
+pub mod projects;
+pub mod pty;
+pub mod sessions;
+pub mod skills;
+pub mod tools;
+pub mod update;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -38,6 +38,9 @@ pub struct AppState {
     pub journals: Journals,
     pub tool_outputs: tools::ToolOutputs,
     pub runs: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Questions the Editor is waiting on, keyed by question id. The answer
+    /// command sends the user's reply through the matching sender.
+    pub answers: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>,
     pub config_dir: PathBuf,
     pub worktrees_dir: PathBuf,
     pub ptys: PtyRegistry,
@@ -697,6 +700,22 @@ async fn cancel_run(state: State<'_, Arc<AppState>>, run_id: String) -> Result<(
 }
 
 #[tauri::command]
+async fn answer_question(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    answers: Value,
+) -> Result<(), String> {
+    let sender = state.answers.lock().await.remove(&id);
+    match sender {
+        Some(sender) => {
+            let _ = sender.send(answers);
+            Ok(())
+        }
+        None => Err("This question is no longer waiting for an answer.".to_string()),
+    }
+}
+
+#[tauri::command]
 async fn undo_turn(
     state: State<'_, Arc<AppState>>,
     turn_id: String,
@@ -918,6 +937,7 @@ pub fn run() {
                 journals: Journals::default(),
                 tool_outputs: tools::ToolOutputs::default(),
                 runs: Mutex::new(HashMap::new()),
+                answers: Mutex::new(HashMap::new()),
                 config_dir,
                 worktrees_dir,
                 ptys: PtyRegistry::default(),
@@ -975,6 +995,7 @@ pub fn run() {
             gather_context,
             run_agent,
             cancel_run,
+            answer_question,
             undo_turn,
             redo_turn,
             reject_file_change,

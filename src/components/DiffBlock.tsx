@@ -1,4 +1,5 @@
-import { Columns2, GitCompare } from "lucide-react";
+import { useState } from "react";
+import { ChevronRight, Columns2, GitCompare } from "lucide-react";
 import type { DiffInfo } from "../types";
 
 function lineClass(line: string): string {
@@ -16,6 +17,9 @@ interface DiffBlockProps {
 }
 
 export function DiffBlock({ diff, compact = false, onOpen }: DiffBlockProps) {
+  // In the chat a diff starts folded: the row names the file, the counts and
+  // two buttons. The code shows only when the user asks for it.
+  const [open, setOpen] = useState(!compact);
   const lines = diff.diff.replace(/\n$/, "").split("\n");
   return (
     <div className="overflow-hidden rounded-lg border border-line bg-panel">
@@ -30,6 +34,18 @@ export function DiffBlock({ diff, compact = false, onOpen }: DiffBlockProps) {
         <span className="shrink-0 font-mono text-[11px] text-danger/90">
           −{diff.removed}
         </span>
+        {compact && (
+          <button
+            type="button"
+            onClick={() => setOpen((value) => !value)}
+            className="focus-ring ml-1 flex h-5 items-center gap-0.5 rounded-lg border border-line px-1.5 text-[11px] text-muted transition hover:border-lineStrong hover:text-ink"
+          >
+            <ChevronRight
+              className={`h-2.5 w-2.5 transition-transform ${open ? "rotate-90" : ""}`}
+            />
+            {open ? "Hide" : "View"}
+          </button>
+        )}
         {onOpen && (
           <button
             type="button"
@@ -42,19 +58,21 @@ export function DiffBlock({ diff, compact = false, onOpen }: DiffBlockProps) {
           </button>
         )}
       </div>
-      <div
-        className={`selectable overflow-auto font-mono text-[11px] leading-[1.6] ${
-          compact ? "max-h-40" : "max-h-72"
-        }`}
-      >
-        <div className="min-w-max py-1">
-          {lines.map((line, index) => (
-            <div key={index} className={`whitespace-pre px-2.5 ${lineClass(line)}`}>
-              {line || " "}
-            </div>
-          ))}
+      {open && (
+        <div
+          className={`selectable overflow-auto font-mono text-[11px] leading-[1.6] ${
+            compact ? "max-h-40" : "max-h-72"
+          }`}
+        >
+          <div className="min-w-max py-1">
+            {lines.map((line, index) => (
+              <div key={index} className={`whitespace-pre px-2.5 ${lineClass(line)}`}>
+                {line || " "}
+              </div>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

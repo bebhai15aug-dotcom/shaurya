@@ -23,6 +23,7 @@ export const TOOL_LABEL: Record<string, string> = {
   create_artifact: "Wrote an artifact",
   write_todos: "Wrote todos",
   read_tool_output: "Read tool output",
+  ask_user: "Asked user",
   freepi_plan: "Plan note",
 };
 
@@ -83,6 +84,22 @@ export function clearText(items: ChatItem[], runId: string): ChatItem[] {
   const index = items.map((item) => item.kind).lastIndexOf("text");
   const kept: ChatItem[] = index === -1 ? items : items.filter((_, i) => i !== index);
   return [...kept, { kind: "text", id: makeId(`${runId}-reset`), content: "" }];
+}
+
+export function appendReasoning(items: ChatItem[], runId: string, delta: string): ChatItem[] {
+  const last = items[items.length - 1];
+  if (last && last.kind === "reasoning") {
+    const next = [...items];
+    next[next.length - 1] = { ...last, content: last.content + delta };
+    return next;
+  }
+  return [...items, { kind: "reasoning", id: makeId(`${runId}-thinking`), content: delta }];
+}
+
+/// Drop the thinking block that is streaming now (a retry starts it again).
+export function clearReasoning(items: ChatItem[]): ChatItem[] {
+  const index = items.map((item) => item.kind).lastIndexOf("reasoning");
+  return index === -1 ? items : items.filter((_, i) => i !== index);
 }
 
 export function upsertRun(runs: Run[], id: string, prompt: string): Run[] {

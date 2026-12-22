@@ -17,8 +17,11 @@ function recapText(run: Run): string | null {
 function changedFiles(run: Run): string[] {
   const out: string[] = [];
   for (const item of run.items) {
-    if (item.kind === "tool" && item.diff && !out.includes(item.diff.path)) {
-      out.push(item.diff.path);
+    if (item.kind === "tool" && item.diff) {
+      const change = `${item.diff.path} (+${item.diff.added} -${item.diff.removed})`;
+      if (!out.some((entry) => entry.startsWith(`${item.diff!.path} (`))) {
+        out.push(change);
+      }
     }
   }
   return out;

@@ -30,6 +30,15 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     needsKey: true,
   },
   {
+    id: "freepi",
+    name: "Free PI AI",
+    kind: "openai",
+    base_url: "https://inference.freepi.ai/v1",
+    model: "deepseek-v4.1-flash",
+    note: "Free · ad-supported",
+    needsKey: true,
+  },
+  {
     id: "openai",
     name: "OpenAI",
     kind: "openai",

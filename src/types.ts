@@ -48,6 +48,8 @@ export interface Settings {
   providers: ProviderConfig[];
   active_provider: string;
   temperature: number;
+  /** "", "low", "medium" or "high". Sent to models that take it. */
+  reasoning_effort: string;
   preferred_provider: "primary" | "fallback";
   /** A latest.json file for the update host. Empty means no update source. */
   update_url: string;
@@ -177,6 +179,14 @@ export interface PtyExit {
 
 export type Specialist = "context" | "planner" | "editor" | "reviewer" | "subagent";
 
+/** One question the Editor asked with the ask_user tool. */
+export interface QuestionPrompt {
+  question: string;
+  header?: string;
+  options?: string[];
+  multi_select?: boolean;
+}
+
 export interface RunStats {
   prompt_tokens: number;
   completion_tokens: number;
@@ -194,8 +204,11 @@ type AgentEventBody =
       detail?: string | null;
     }
   | { type: "text_delta"; run_id: string; delta: string }
+  | { type: "reasoning"; run_id: string; delta: string }
   | { type: "text_reset"; run_id: string }
   | { type: "plan"; run_id: string; plan: string }
+  | { type: "sponsored"; run_id: string; text: string }
+  | { type: "question"; run_id: string; id: string; questions: QuestionPrompt[] }
   | {
       type: "tool_call";
       run_id: string;
@@ -258,6 +271,7 @@ export type AgentEvent = AgentEventBody & { thread_id: string };
 
 export type ChatItem =
   | { kind: "text"; id: string; content: string }
+  | { kind: "reasoning"; id: string; content: string }
   | {
       kind: "step";
       id: string;
@@ -266,6 +280,16 @@ export type ChatItem =
       detail?: string | null;
     }
   | { kind: "plan"; id: string; plan: string }
+  | { kind: "sponsored"; id: string; text: string }
+  | {
+      kind: "question";
+      id: string;
+      questions: QuestionPrompt[];
+      pending: boolean;
+      /** The answers picked for each question, in the same order. */
+      answers?: string[][];
+      skipped?: boolean;
+    }
   | {
       kind: "tool";
       id: string;

@@ -88,28 +88,160 @@ Shaurya felt dumber. The causes found:
 - `cargo check --release --offline` passes.
 - `cargo test --release --lib --offline`: 26 passed, 0 failed.
 
-## Not done yet
+## Status on 22 Dec, 07:20 (new chat `E615836E`)
 
-- `npm run tauri build` was started and interrupted; `/Applications/Shaurya.app`
-  and the bundle are still the old 0.4.0 build.
-- No live run against FreePi or Freebuff since the change.
-- Optional leftovers: Anthropic prompt caching, images in `read_files`, a
-  `reasoning_effort` setting, showing reasoning in the UI, a FreePi preset with
-  a note, bumping the version to 0.5.0.
+- Git initialized (`main`, first commit `7be9cbd`); secrets and `tools/bin`
+  are in `.gitignore`.
+- Version bumped to 0.5.0 (`package.json`, `Cargo.toml`, `Cargo.lock`,
+  `tauri.conf.json`).
+- `node tools/release/build.mjs` succeeded (run with `unconfined`, the
+  sandbox blocks FSEvents so `tauri build` fails with
+  `FSEventStreamStart returned false`).
+  Output: `src-tauri/target/release/bundle/update/` (Shaurya.app.tar.gz,
+  .sig, latest.json, Shaurya_0.5.0_aarch64.dmg, Shaurya.dmg, upload.txt).
+- `/Applications/Shaurya.app` replaced with 0.5.0, signature verified, and
+  the app launched again.
+
+## CRM test and fixes (same chat `E615836E`, 22 Dec ~08:30)
+
+Ran Shaurya's real pipeline headless (new `src-tauri/examples/headless.rs`,
+same settings/prompts/tools/orchestrator as the app):
+
+    CARGO_NET_OFFLINE=true cargo build --release --example headless --offline \
+      --features tauri/custom-protocol
+    src-tauri/target/release/examples/headless <project-dir> "<prompt>"
+
+The CRM prompt wrote a good plan, then `index.html` and `styles.css`, then the
+Free PI AI gateway returned the canned text "I could not produce a reply for
+this turn. Please send your message again." (streamed as the Editor's final
+answer). The nudge did not fire because `diffs` was not empty, the Reviewer
+ran on 2 of 3 files and said "Not shippable yet", and `app.js` was never
+written. That is the "dumb" failure: the orchestration gave up after one bad
+gateway reply.
+
+Fixed in `src-tauri/src/llm_client.rs`:
+- An empty reply, an empty-reply error, or the canned "could not produce a
+  reply" text is retried up to 3 attempts (`no_real_reply`,
+  `is_empty_reply_error`); a retry sends `ProviderSwitch` with from == to so
+  the UI clears the streamed text and shows a notice.
+- `ContentFilter` drops zero-width characters (U+200B/200C/200D/FEFF) before
+  matching tags; handles the `</｜DSML｜ invoke>` close form and the
+  `</｜DSML｜ calls>` wrapper; `parse_dsml_calls` turned the old raw DSML into
+  visible text (session run 16).
+- `parse_dsml_calls`/`dsml_arguments` read the DeepSeek
+  `<｜DSML｜ parameter name="…">value</… parameter>` form into JSON arguments.
+- The `**Sponsored:** …` paragraph a gateway adds to a reply is taken out of
+  the visible text (`FilterMode::Sponsored`) and returned as
+  `Completion.sponsored`.
+
+In `src-tauri/src/orchestrator.rs`:
+- `AgentEvent::Sponsored { run_id, text }` emitted in `run_chat` and
+  `run_editor`; the ad is no longer replayed as model text.
+- `needs_push` ignores `diffs` now (one nudge after any tool-less stop that
+  asks a question or offers A/B/C options) and also spots option lists and
+  "say a" tails; the reminder says to pick a choice, not ask.
+- New `ask_user` tool (`tools.rs`), handled in `execute_tool` through
+  `state.answers` (oneshot); emits `AgentEvent::Question { id, questions }`;
+  new Tauri command `answer_question` (in `lib.rs`) returns the answer as the
+  tool result, so the turn continues in the same message.
+- `src/components/ChatPane.tsx`: Sponsored banner card and Question card
+  (options, free text, Skip). `src/types.ts`, `src/App.tsx`,
+  `src/lib/format.ts` updated. `src-tauri/src/prompts/editor.txt`: no A/B/C
+  menus, do not mention the Sponsored ad, use ask_user when truly blocked.
+- `src-tauri/src/lib.rs` modules are `pub` so the example can link the lib.
+
+Checked: `npx tsc --noEmit`, `cargo test --release --lib --offline` (31
+passed). Not yet re-tested against the live gateway (the Allow bar for
+network/unconfined timed out — the user was away). Not rebuilt into the app
+yet (`node tools/release/build.mjs` again, then copy to `/Applications`).
+
+## Live CRM re-test and final state (same chat, 22 Dec ~12:45)
+
+- A retry after an empty/canned reply now starts with the next provider that
+  has the same model (`rotated_providers` / `next_provider_label`), so the
+  free gateway (Free PI AI) failing does not end the turn; when Free PI AI
+  keeps answering with the canned text, the work moves to SandBase AI and
+  finishes. Seen live: `[provider] Free PI AI -> SandBase AI (No reply came
+  back. Trying again.)` (SandBase sometimes streams truncated tool arguments;
+  the model retried and recovered).
+- `looks_like_an_announcement` catches short "next step" notes ("Now the app
+  logic.", "Running the final checks now."), even after the Sponsored strip
+  left newlines or the model's reply to the ad; `needs_push` now allows up to
+  two nudges. The reminder tells the model to choose and continue.
+- The streamed message text is trimmed after the ad paragraph is removed.
+- Editor now prints `[editor] stop: nudges=0 needs_push=true …` and
+  `[editor] nudge sent` to stderr (useful in headless runs).
+- Last headless CRM run (12:35): built `index.html`, `styles.css`, `store.js`,
+  `views.js`, `app.js` in one turn; the Editor asked "A) stop B) extras C)
+  something wrong", the nudge fired, it replied "The work is complete. No
+  further choices are needed from you.", ran `node --check` plus a Node smoke
+  test, and wrote a final summary. Reviewer still comments (by design).
+- `node tools/release/build.mjs` rebuilt the bundle; `/Applications/Shaurya.app`
+  is 0.5.0 from that build (signature verified) and was relaunched.
+- 32 lib tests pass. The `probe_tests` module was removed after the run.
+  Changes after the first 0.5.0 commit are uncommitted.
+
+## Final round: the rest of P1/P2 (same chat, 22 Dec ~15:25)
+
+- `looks_like_an_announcement` now checks the last sentence too ("Shell and
+  styles are in place. Now the app logic — …" was missed before).
+- Planner has the read-only tools (no `write_todos`, `MAX_PLANNER_ROUNDS = 4`)
+  and `planner.txt` says it may check the code first.
+- Editor tells the model when only a few steps are left (≤ 15 steps, every 5).
+- Project rules also read `.knowledge.md`.
+- `reasoning_effort` setting (Auto / Low / Medium / High) in Settings → General
+  (`config.rs`, `SettingsModal.tsx`); sent only to o-series / gpt-5+ / codex
+  and OpenRouter (`sends_reasoning_effort`).
+- Anthropic requests mark the system prompt, last tool and newest message with
+  `cache_control: ephemeral` (prompt caching) and use `max_output_tokens`.
+- `read_file` / `read_files` attach PNG/JPEG/GIF/WebP images (`ImagePart`,
+  `ToolOutcome.images`, `model_takes_images`); a text-only model is told the
+  image was not attached.
+- Thinking text is streamed (`StreamSignal::Reasoning` → `AgentEvent::Reasoning`)
+  and shown in a collapsible Thinking block in the chat.
+- Free PI AI is a preset again (`providers.ts`) with an ad note in the provider
+  card. History turns list changed files with `(+added -removed)` counts.
+- Live check: 15:20 headless CRM run finished clean (`index.html`, `styles.css`,
+  `app.js`, headless-Chrome checks, nudge after an A/B/C question, Reviewer:
+  "Requirements are all met"), 255k tokens, no gateway errors. `cargo test`:
+  35 passed. `node tools/release/build.mjs` rebuilt; `/Applications/Shaurya.app`
+  is 0.5.0 from 15:26 and was relaunched.
+
+## 0.6.0 — end_turn, fewer questions, quieter chat (22 Dec ~15:40)
+
+- Real sessions (photobooth → Laravel + Filament) showed the Editor still
+  ending almost every turn with an A/B/C menu ("Which Filament admin login?",
+  "Seeded site first…?"). The keyword nudge missed `**A)**` (bold marks) and
+  questions further than 360 chars from the end.
+- New `end_turn` tool: the Editor finishes a turn by calling
+  `end_turn { message }`. `run_editor` treats it as the end (the message
+  becomes the final text when the reply has none).
+- Nudges: up to 3, and `needs_push` strips markdown (`*`, `_`, `` ` ``), looks
+  at the last 700 chars, and also catches "say the word", "unless you say",
+  "I'd take / pick / go with", "should I", "do not want", "want me to",
+  "please confirm". The reminder tells the model to call `end_turn`, picks
+  the obvious default and says not to ask about small things.
+- `editor.txt` rewritten: "The user dislikes being asked to confirm small
+  things…" with examples (local admin login, default panel setup, placeholder
+  data, file names, versions, colours); `ask_user` is described and only for
+  what truly blocks; tools list now covers `ask_user`, `end_turn`,
+  `spawn_subagent`, `create_artifact`.
+- Chat: a file's diff now starts folded behind View / Open (`DiffBlock.tsx`),
+  so edits show as a row with +added/−removed instead of code in the thread.
+- Version bumped to 0.6.0 (`package.json`, `Cargo.toml`, `Cargo.lock`,
+  `tauri.conf.json`); 35 tests pass; `tsc` clean.
 
 ## Next steps
 
-1. Rebuild: `npm run tauri build` (or `node tools/release/build.mjs --notes "…"`),
-   then copy `Shaurya.app` to `/Applications` and restart it.
-2. Grant Full Disk Access: System Settings → Privacy & Security → Full Disk
+1. In the app: run the CRM-style prompt with Free PI AI active. Expect all
+   files to be written, a "The reply came back empty…" notice when the free
+   gateway hiccups, and no A/B/C menu at the end.
+2. Check the Sponsored banner under an assistant reply and the Question card
+   when the Editor calls `ask_user`.
+3. Grant Full Disk Access: System Settings → Privacy & Security → Full Disk
    Access → add `/Applications/Shaurya.app` (needed for shell commands in
    Desktop folders). Restart Shaurya.
-3. Smoke test in a test project with the Free PI AI provider:
-   - a DSML/`freepi_plan` reply should still run as a tool call or a plan note
-     and the Editor should keep working;
-   - a task ending in a question should trigger the one nudge;
-   - `run_terminal_command` should list the project folder (`ls .`).
-4. Then test with the other provider (SandBase) for failover and reasoning
+4. Test with SandBase as the active provider for failover and reasoning
    replay.
 
 ## Reference paths (read-only)

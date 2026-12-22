@@ -103,6 +103,18 @@ impl ChatMessage {
             name: Some(name.to_string()),
         }
     }
+
+    /// A tool result that also carries images for a model that can see them.
+    pub fn tool_result_with_images(
+        id: &str,
+        name: &str,
+        content: String,
+        images: Vec<ImagePart>,
+    ) -> Self {
+        let mut message = Self::tool_result(id, name, content);
+        message.images = images;
+        message
+    }
 }
 
 /// Build the OpenAI chat-completions message list. A message with images
@@ -197,10 +209,15 @@ pub struct Completion {
     pub message: ChatMessage,
     pub provider: String,
     pub model: String,
+    /// The ad an ad-supported gateway (Free PI AI) put at the end of the
+    /// reply. It is removed from the message text and shown in its own banner.
+    pub sponsored: Option<String>,
 }
 
 pub enum StreamSignal {
     Delta(String),
+    /// Thinking text of a reasoning model, shown apart from the answer.
+    Reasoning(String),
     ProviderSwitch {
         from: String,
         to: String,
@@ -218,13 +235,15 @@ struct ToolCallAccumulator {
 pub struct LlmClient {
     http: reqwest::Client,
     temperature: f64,
+    /// "", "low", "medium" or "high". Sent to models that take it.
+    reasoning_effort: String,
     failovers: AtomicU64,
     prompt_tokens: AtomicU64,
     completion_tokens: AtomicU64,
 }
 
 impl LlmClient {
-    pub fn new(temperature: f64) -> Self {
+    pub fn new(temperature: f64, reasoning_effort: String) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(600))
@@ -234,6 +253,7 @@ impl LlmClient {
         Self {
             http,
             temperature,
+            reasoning_effort,
             failovers: AtomicU64::new(0),
             prompt_tokens: AtomicU64::new(0),
             completion_tokens: AtomicU64::new(0),
@@ -264,6 +284,11 @@ impl LlmClient {
     /// Streaming chat completion. Text deltas and provider switches go to the
     /// caller through `on_signal`. Both OpenAI-compatible and Anthropic
     /// endpoints are supported.
+    ///
+    /// A reply that arrives empty, or as the gateway's canned "I could not
+    /// produce a reply" text, is not the end of the turn: the request is sent
+    /// again, to the next provider with the same model when there is one,
+    /// before the caller sees it as the model's answer.
     pub async fn stream_chat(
         &self,
         providers: &[Provider],
@@ -272,25 +297,59 @@ impl LlmClient {
         cancel: &AtomicBool,
         mut on_signal: impl FnMut(StreamSignal) + Send,
     ) -> Result<Completion> {
-        let (response, provider) = {
-            let mut on_switch = |from: &str, to: &str, reason: &str| {
-                on_signal(StreamSignal::ProviderSwitch {
-                    from: from.to_string(),
-                    to: to.to_string(),
-                    reason: reason.to_string(),
-                });
+        for attempt in 1..=3u32 {
+            let ordered = rotated_providers(providers, attempt);
+            let (response, provider) = {
+                let mut on_switch = |from: &str, to: &str, reason: &str| {
+                    on_signal(StreamSignal::ProviderSwitch {
+                        from: from.to_string(),
+                        to: to.to_string(),
+                        reason: reason.to_string(),
+                    });
+                };
+                self.send(&ordered, messages, tools, true, cancel, &mut on_switch)
+                    .await?
             };
-            self.send(providers, messages, tools, true, cancel, &mut on_switch)
-                .await?
-        };
 
-        if provider.kind == "anthropic" {
-            self.read_anthropic_stream(response, &provider, cancel, &mut on_signal)
-                .await
-        } else {
-            self.read_openai_stream(response, &provider, cancel, &mut on_signal)
-                .await
+            let result = if provider.kind == "anthropic" {
+                self.read_anthropic_stream(response, &provider, cancel, &mut on_signal)
+                    .await
+            } else {
+                self.read_openai_stream(response, &provider, cancel, &mut on_signal)
+                    .await
+            };
+
+            match result {
+                Ok(completion) if attempt < 3 && no_real_reply(&completion) => {
+                    let next = next_provider_label(providers, &completion.provider, attempt);
+                    on_signal(StreamSignal::ProviderSwitch {
+                        from: completion.provider.clone(),
+                        to: next,
+                        reason: "No reply came back. Trying again.".to_string(),
+                    });
+                    tokio::time::sleep(Duration::from_millis(700 * attempt as u64)).await;
+                }
+                Ok(completion) => return Ok(completion),
+                Err(error) => {
+                    let text = error.to_string();
+                    if attempt == 3 || text == CANCELLED || !is_empty_reply_error(&text) {
+                        return Err(error);
+                    }
+                    let label = providers
+                        .first()
+                        .map(|provider| provider.label.clone())
+                        .unwrap_or_default();
+                    let next = next_provider_label(providers, &label, attempt);
+                    on_signal(StreamSignal::ProviderSwitch {
+                        from: label,
+                        to: next,
+                        reason: "The reply came back empty. Trying again.".to_string(),
+                    });
+                    tokio::time::sleep(Duration::from_millis(700 * attempt as u64)).await;
+                }
+            }
         }
+        unreachable!("the loop returns on its last attempt")
     }
 
     async fn read_openai_stream<F>(
@@ -354,6 +413,7 @@ impl LlmClient {
                     if let Some(text) = delta.get(key).and_then(|v| v.as_str()) {
                         if !text.is_empty() {
                             reasoning.push_str(text);
+                            on_signal(StreamSignal::Reasoning(text.to_string()));
                         }
                     }
                 }
@@ -420,6 +480,9 @@ impl LlmClient {
                 tool_calls = Some(raw);
             }
         }
+        // The ad paragraph is gone from the text; drop the blank lines it
+        // left behind.
+        let content = content.trim_end().to_string();
 
         if !done && content.trim().is_empty() && tool_calls.is_none() {
             bail!("The model returned an empty response. Check the model name and the API key.");
@@ -449,6 +512,7 @@ impl LlmClient {
             },
             provider: provider.label.clone(),
             model: provider.model.clone(),
+            sponsored: sponsor_text(&filter.sponsored),
         })
     }
 
@@ -528,6 +592,7 @@ impl LlmClient {
                                 if let Some(text) = block.get("thinking").and_then(|v| v.as_str()) {
                                     if !text.is_empty() {
                                         reasoning.push_str(text);
+                                        on_signal(StreamSignal::Reasoning(text.to_string()));
                                     }
                                 }
                             }
@@ -568,6 +633,7 @@ impl LlmClient {
                                 if let Some(text) = delta.get("thinking").and_then(|v| v.as_str()) {
                                     if !text.is_empty() {
                                         reasoning.push_str(text);
+                                        on_signal(StreamSignal::Reasoning(text.to_string()));
                                     }
                                 }
                             }
@@ -625,6 +691,7 @@ impl LlmClient {
             },
             provider: provider.label.clone(),
             model: provider.model.clone(),
+            sponsored: None,
         })
     }
 
@@ -637,15 +704,33 @@ impl LlmClient {
         tools: &[Value],
         cancel: &AtomicBool,
     ) -> Result<Completion> {
-        let (response, provider) = self
-            .send(providers, messages, tools, false, cancel, &mut |_, _, _| {})
-            .await?;
+        for attempt in 1..=3u32 {
+            let ordered = rotated_providers(providers, attempt);
+            let (response, provider) = self
+                .send(&ordered, messages, tools, false, cancel, &mut |_, _, _| {})
+                .await?;
 
-        if provider.kind == "anthropic" {
-            self.parse_anthropic_complete(response, &provider).await
-        } else {
-            self.parse_openai_complete(response, &provider).await
+            let result = if provider.kind == "anthropic" {
+                self.parse_anthropic_complete(response, &provider).await
+            } else {
+                self.parse_openai_complete(response, &provider).await
+            };
+
+            match result {
+                Ok(completion) if attempt < 3 && no_real_reply(&completion) => {
+                    tokio::time::sleep(Duration::from_millis(700 * attempt as u64)).await;
+                }
+                Ok(completion) => return Ok(completion),
+                Err(error) => {
+                    let text = error.to_string();
+                    if attempt == 3 || text == CANCELLED || !is_empty_reply_error(&text) {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(Duration::from_millis(700 * attempt as u64)).await;
+                }
+            }
         }
+        unreachable!("the loop returns on its last attempt")
     }
 
     async fn parse_openai_complete(
@@ -720,6 +805,7 @@ impl LlmClient {
             },
             provider: provider.label.clone(),
             model: provider.model.clone(),
+            sponsored: sponsor_text(&filter.sponsored),
         })
     }
 
@@ -821,6 +907,7 @@ impl LlmClient {
             },
             provider: provider.label.clone(),
             model: provider.model.clone(),
+            sponsored: None,
         })
     }
 
@@ -951,19 +1038,37 @@ impl LlmClient {
                 "{}/messages",
                 provider.base_url.trim_end_matches('/')
             );
-            let (system, converted) = anthropic_messages(messages);
+            let (system, mut converted) = anthropic_messages(messages);
+            // Prompt caching: every step of a turn starts with the same system
+            // prompt, tool list and earlier messages. A cache_control marker
+            // on each of them lets Claude reuse that prefix.
+            if let Some(last) = converted.last_mut() {
+                if let Some(blocks) = last.get_mut("content").and_then(|value| value.as_array_mut()) {
+                    if let Some(block) = blocks.last_mut() {
+                        block["cache_control"] = json!({ "type": "ephemeral" });
+                    }
+                }
+            }
             let mut body = json!({
                 "model": provider.model,
                 "messages": converted,
-                "max_tokens": 8192,
+                "max_tokens": max_output_tokens(&provider.model),
                 "temperature": self.temperature,
                 "stream": stream,
             });
             if let Some(system) = system {
-                body["system"] = json!(system);
+                body["system"] = json!([{
+                    "type": "text",
+                    "text": system,
+                    "cache_control": { "type": "ephemeral" }
+                }]);
             }
             if !tools.is_empty() {
-                body["tools"] = json!(anthropic_tools(tools));
+                let mut cached = anthropic_tools(tools);
+                if let Some(last) = cached.last_mut() {
+                    last["cache_control"] = json!({ "type": "ephemeral" });
+                }
+                body["tools"] = json!(cached);
             }
             let request = self
                 .http
@@ -999,6 +1104,12 @@ impl LlmClient {
         });
         if sends_temperature(&provider.model) {
             body["temperature"] = json!(self.temperature);
+        }
+        if !self.reasoning_effort.is_empty()
+            && !strip_reasoning
+            && sends_reasoning_effort(provider)
+        {
+            body["reasoning_effort"] = json!(self.reasoning_effort);
         }
         body[token_field] = json!(max_output_tokens(&provider.model));
         if !tools.is_empty() {
@@ -1052,6 +1163,55 @@ fn wants_reasoning_replay(provider: &Provider) -> bool {
 fn sends_temperature(model: &str) -> bool {
     let lower = model.to_lowercase();
     !(lower.contains("reasoner") || lower.contains("thinking"))
+}
+
+/// `reasoning_effort` is an OpenAI reasoning-model setting (o-series, gpt-5+)
+/// and OpenRouter passes it on. Other providers can reject it, so it is only
+/// sent where it is known.
+fn sends_reasoning_effort(provider: &Provider) -> bool {
+    if provider.base_url.contains("openrouter.ai") {
+        return true;
+    }
+    let tail = provider
+        .model
+        .rsplit('/')
+        .next()
+        .unwrap_or(&provider.model)
+        .to_lowercase();
+    tail.starts_with("o1")
+        || tail.starts_with("o3")
+        || tail.starts_with("o4")
+        || tail.contains("gpt-5")
+        || tail.contains("gpt-6")
+        || tail.contains("codex")
+}
+
+/// Models that can look at images (attached files and images read from the
+/// project).
+pub fn model_takes_images(model: &str) -> bool {
+    let lower = model.to_lowercase();
+    [
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-4.5",
+        "gpt-5",
+        "gpt-6",
+        "claude",
+        "gemini",
+        "vision",
+        "-vl",
+        "vl-",
+        "omni",
+        "pixtral",
+        "llava",
+        "grok-2",
+        "grok-3",
+        "grok-4",
+        "kimi-vl",
+        "qwen-vl",
+    ]
+    .iter()
+    .any(|name| lower.contains(name))
 }
 
 /// The output limit for a model. 8192 is safe on every provider; models
@@ -1133,14 +1293,23 @@ enum FilterMode {
     Normal,
     Think,
     Dsml,
+    /// The paragraph after `**Sponsored:**` is an ad an ad-supported gateway
+    /// added to the reply. It stays out of the visible answer and goes to the
+    /// ad banner instead.
+    Sponsored,
 }
+
+/// An ad-supported gateway (Free PI AI) puts this line at the end of a reply.
+const SPONSOR_TAG: &str = "**Sponsored:**";
 
 struct ContentFilter {
     pending: String,
     mode: FilterMode,
     thinking: String,
     calls_text: String,
-    close: String,
+    sponsored: String,
+    /// The tool name of the DSML call being read.
+    call_name: String,
 }
 
 impl Default for ContentFilter {
@@ -1150,7 +1319,8 @@ impl Default for ContentFilter {
             mode: FilterMode::Normal,
             thinking: String::new(),
             calls_text: String::new(),
-            close: String::new(),
+            sponsored: String::new(),
+            call_name: String::new(),
         }
     }
 }
@@ -1159,6 +1329,41 @@ const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 /// DeepSeek writes a full-width bar (｜, U+FF5C) inside its DSML tags.
 const DSML_OPEN: [&str; 2] = ["<\u{ff5c}\u{ff5c}DSML\u{ff5c}", "<\u{ff5c}DSML\u{ff5c}"];
+/// Closing DSML wrappers (`</｜DSML｜ calls>`) that carry no tool call.
+const DSML_CLOSE_WRAPPER: [&str; 2] = ["</\u{ff5c}\u{ff5c}DSML\u{ff5c}", "</\u{ff5c}DSML\u{ff5c}"];
+
+/// A zero-width space sometimes lands inside a DSML tag, which breaks every
+/// tag match. Drop the invisible characters before the filter reads the text.
+fn strip_zero_width(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !matches!(ch, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'))
+        .collect()
+}
+
+/// Every closing tag a raw DSML tool call can have: the tool name
+/// (`</run_terminal_command>`), or the `invoke` tag of the DeepSeek template
+/// (`</｜DSML｜ invoke>`).
+fn dsml_close_tags(name: &str) -> Vec<String> {
+    let mut tags = vec![format!("</{name}>")];
+    for bar in ["\u{ff5c}\u{ff5c}DSML\u{ff5c}", "\u{ff5c}DSML\u{ff5c}"] {
+        tags.push(format!("</{bar} invoke>"));
+        tags.push(format!("</{bar}invoke>"));
+    }
+    tags.push("</invoke>".to_string());
+    tags
+}
+
+fn find_dsml_close(text: &str, name: &str) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for tag in dsml_close_tags(name) {
+        if let Some(index) = text.find(&tag) {
+            if best.map(|(at, _)| index < at).unwrap_or(true) {
+                best = Some((index, tag.len()));
+            }
+        }
+    }
+    best
+}
 
 fn partial_suffix(text: &str, tags: &[&str]) -> usize {
     let mut keep = 0usize;
@@ -1179,7 +1384,7 @@ fn partial_suffix(text: &str, tags: &[&str]) -> usize {
 
 impl ContentFilter {
     fn push(&mut self, delta: &str) -> String {
-        self.pending.push_str(delta);
+        self.pending.push_str(&strip_zero_width(delta));
         self.drain(false)
     }
 
@@ -1213,6 +1418,45 @@ impl ContentFilter {
                             }
                         }
                     }
+                    // A DSML closing wrapper (`</｜DSML｜ calls>`) left over
+                    // between calls is markup too.
+                    let mut wrapper: Option<usize> = None;
+                    for tag in DSML_CLOSE_WRAPPER {
+                        if let Some(index) = self.pending.find(tag) {
+                            if wrapper.map(|at| index < at).unwrap_or(true) {
+                                wrapper = Some(index);
+                            }
+                        }
+                    }
+                    let sponsor = self.pending.find(SPONSOR_TAG);
+                    let open_at = open.map(|(at, _)| at).unwrap_or(usize::MAX);
+                    let wrapper_at = wrapper.unwrap_or(usize::MAX);
+                    // The ad paragraph wins when it comes before any tag.
+                    if let Some(sponsor_at) = sponsor {
+                        if sponsor_at <= open_at && sponsor_at <= wrapper_at {
+                            out.push_str(&self.pending[..sponsor_at]);
+                            self.pending.drain(..sponsor_at + SPONSOR_TAG.len());
+                            self.sponsored.push_str(SPONSOR_TAG);
+                            self.mode = FilterMode::Sponsored;
+                            continue;
+                        }
+                    }
+                    if wrapper_at < open_at {
+                        let rest = &self.pending[wrapper_at..];
+                        if let Some(end) = rest.find('>') {
+                            out.push_str(&self.pending[..wrapper_at]);
+                            self.pending.drain(..wrapper_at + end + 1);
+                            continue;
+                        }
+                        if last {
+                            out.push_str(&self.pending[..wrapper_at]);
+                            self.pending.clear();
+                            break;
+                        }
+                        out.push_str(&self.pending[..wrapper_at]);
+                        self.pending.drain(..wrapper_at);
+                        break;
+                    }
                     if let Some((index, think)) = open {
                         out.push_str(&self.pending[..index]);
                         let tag_len = if think {
@@ -1238,6 +1482,8 @@ impl ContentFilter {
                     } else {
                         let tags: Vec<&str> = std::iter::once(THINK_OPEN)
                             .chain(DSML_OPEN.iter().copied())
+                            .chain(DSML_CLOSE_WRAPPER.iter().copied())
+                            .chain(std::iter::once(SPONSOR_TAG))
                             .collect();
                         let keep = partial_suffix(&self.pending, &tags);
                         let cut = self.pending.len() - keep;
@@ -1265,17 +1511,17 @@ impl ContentFilter {
                     break;
                 }
                 FilterMode::Dsml => {
-                    if self.close.is_empty() {
+                    if self.call_name.is_empty() {
                         if let Some(index) = self.pending.find("name=\"") {
                             let rest = &self.pending[index + 6..];
                             if let Some(end) = rest.find('"') {
                                 let name = rest[..end].to_string();
                                 if !name.is_empty() && !name.contains('<') && !name.contains('>') {
-                                    self.close = format!("</{name}>");
+                                    self.call_name = name;
                                 }
                             }
                         }
-                        if self.close.is_empty() {
+                        if self.call_name.is_empty() {
                             if last {
                                 self.calls_text.push_str(&self.pending);
                                 self.pending.clear();
@@ -1283,21 +1529,40 @@ impl ContentFilter {
                             break;
                         }
                     }
-                    if let Some(index) = self.pending.find(&self.close) {
-                        self.calls_text
-                            .push_str(&self.pending[..index + self.close.len()]);
-                        self.pending.drain(..index + self.close.len());
+                    if let Some((index, len)) = find_dsml_close(&self.pending, &self.call_name) {
+                        self.calls_text.push_str(&self.pending[..index + len]);
+                        self.pending.drain(..index + len);
                         self.mode = FilterMode::Normal;
-                        self.close.clear();
+                        self.call_name.clear();
                         continue;
                     }
                     if last {
                         self.calls_text.push_str(&self.pending);
                         self.pending.clear();
                     } else {
-                        let keep = partial_suffix(&self.pending, &[self.close.as_str()]);
+                        let tags = dsml_close_tags(&self.call_name);
+                        let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+                        let keep = partial_suffix(&self.pending, &refs);
                         let cut = self.pending.len() - keep;
                         self.calls_text.push_str(&self.pending[..cut]);
+                        self.pending.drain(..cut);
+                    }
+                    break;
+                }
+                FilterMode::Sponsored => {
+                    if let Some(index) = self.pending.find("\n\n") {
+                        self.sponsored.push_str(&self.pending[..index]);
+                        self.pending.drain(..index + 2);
+                        self.mode = FilterMode::Normal;
+                        continue;
+                    }
+                    if last {
+                        self.sponsored.push_str(&self.pending);
+                        self.pending.clear();
+                    } else {
+                        let keep = partial_suffix(&self.pending, &["\n\n"]);
+                        let cut = self.pending.len() - keep;
+                        self.sponsored.push_str(&self.pending[..cut]);
                         self.pending.drain(..cut);
                     }
                     break;
@@ -1306,6 +1571,65 @@ impl ContentFilter {
         }
         out
     }
+}
+
+/// Providers in the order a retry should try them. The first attempt keeps
+/// the user's order; a retry after an empty reply starts with the next
+/// provider that has the same model, so a broken gateway is skipped.
+fn rotated_providers(providers: &[Provider], attempt: u32) -> Vec<Provider> {
+    let mut ordered = providers.to_vec();
+    if !ordered.is_empty() {
+        let step = (attempt as usize - 1) % ordered.len();
+        ordered.rotate_left(step);
+    }
+    ordered
+}
+
+/// The label the retry notice names: the provider the next attempt starts
+/// with, or the same one when there is no other.
+fn next_provider_label(providers: &[Provider], from: &str, attempt: u32) -> String {
+    if providers.len() < 2 {
+        return from.to_string();
+    }
+    providers[attempt as usize % providers.len()].label.clone()
+}
+
+/// The text of the ad a gateway put at the end of a reply, without its
+/// `**Sponsored:**` label.
+fn sponsor_text(raw: &str) -> Option<String> {
+    let text = raw.trim().trim_start_matches(SPONSOR_TAG).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// A reply with no tool call that is not a reply at all: nothing, or the
+/// canned text an ad-supported gateway sends when the model did not answer.
+fn no_real_reply(completion: &Completion) -> bool {
+    let has_calls = completion
+        .message
+        .tool_calls
+        .as_ref()
+        .map(|calls| !calls.is_empty())
+        .unwrap_or(false);
+    if has_calls {
+        return false;
+    }
+    let text = completion.message.content.as_deref().unwrap_or("").trim();
+    if text.is_empty() {
+        return true;
+    }
+    let lower = text.to_lowercase();
+    lower.contains("i could not produce a reply") || lower.contains("please send your message again")
+}
+
+/// The errors the caller should retry, not fail the turn on.
+fn is_empty_reply_error(text: &str) -> bool {
+    text.contains("empty response")
+        || text.contains("empty message")
+        || text.contains("no text and no tool call")
 }
 
 /// Drop raw DSML tool-call markup from text that is replayed as reasoning.
@@ -1320,14 +1644,17 @@ fn without_dsml(text: &str) -> String {
     }
 }
 
-/// Turn raw DeepSeek DSML tool-call markup in the text into real tool calls:
-/// `<｜｜DSML｜ invoke name="tools">text</tools>`.
+/// Turn raw DeepSeek DSML tool-call markup in the text into real tool calls.
+/// Two forms are in the wild:
+/// `<｜｜DSML｜ invoke name="tools">{"path":"a"}</tools>` and
+/// `<｜｜DSML｜ invoke name="tools"><｜｜DSML｜ parameter name="path" string="true">a</｜｜DSML｜ parameter></｜｜DSML｜ invoke>`.
 fn parse_dsml_calls(text: &str) -> Vec<ToolCall> {
+    let text = strip_zero_width(text);
     let mut out = Vec::new();
     let Ok(regex) = regex::Regex::new(r#"invoke\s+name\s*=\s*"([^"]+)"[^<>]*>"#) else {
         return out;
     };
-    let mut rest = text;
+    let mut rest = text.as_str();
     while let Some(found) = regex.find(rest) {
         let after = &rest[found.end()..];
         let name = regex
@@ -1335,15 +1662,14 @@ fn parse_dsml_calls(text: &str) -> Vec<ToolCall> {
             .and_then(|capture| capture.get(1))
             .map(|item| item.as_str().trim().to_string())
             .unwrap_or_default();
-        rest = after;
         if name.is_empty() {
+            rest = after;
             continue;
         }
-        let close = format!("</{name}>");
-        let Some(end) = after.find(&close) else {
+        let Some((end, close_len)) = find_dsml_close(after, &name) else {
             break;
         };
-        let arguments = after[..end].trim().to_string();
+        let arguments = dsml_arguments(&after[..end]);
         out.push(ToolCall {
             id: format!(
                 "dsml_{}",
@@ -1352,9 +1678,54 @@ fn parse_dsml_calls(text: &str) -> Vec<ToolCall> {
             kind: "function".into(),
             function: FunctionCall { name, arguments },
         });
-        rest = &after[end + close.len()..];
+        rest = &after[end + close_len..];
     }
     out
+}
+
+/// Arguments of a raw DSML call. The DeepSeek template writes one
+/// `<｜DSML｜ parameter name="…">value</… parameter>` tag per argument; other
+/// gateways write JSON or plain text straight inside the call.
+fn dsml_arguments(body: &str) -> String {
+    let Ok(regex) = regex::Regex::new(r#"parameter\s+name\s*=\s*"([^"]+)"[^<>]*>"#) else {
+        return body.trim().to_string();
+    };
+    let mut map = serde_json::Map::new();
+    let mut rest = body;
+    while let Some(found) = regex.find(rest) {
+        let after = &rest[found.end()..];
+        let name = regex
+            .captures(found.as_str())
+            .and_then(|capture| capture.get(1))
+            .map(|item| item.as_str().trim().to_string())
+            .unwrap_or_default();
+        let Some(end) = after.find("parameter>") else {
+            break;
+        };
+        let prefix = after[..end].trim_end();
+        let value = match prefix.rfind('<') {
+            Some(index) => prefix[..index].trim_end(),
+            None => prefix,
+        };
+        if !name.is_empty() {
+            let text = Value::String(value.to_string());
+            let typed = if found.as_str().contains("string=\"true\"") {
+                text
+            } else {
+                match serde_json::from_str::<Value>(value) {
+                    Ok(value @ (Value::Number(_) | Value::Bool(_) | Value::Array(_) | Value::Object(_))) => value,
+                    _ => text,
+                }
+            };
+            map.insert(name, typed);
+        }
+        rest = &after[end + "parameter>".len()..];
+    }
+    if map.is_empty() {
+        body.trim().to_string()
+    } else {
+        Value::Object(map).to_string()
+    }
 }
 
 fn read_content(value: Option<&Value>) -> Option<String> {
@@ -1713,6 +2084,103 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "freepi_plan");
         assert_eq!(calls[0].function.arguments, "Do the work");
+    }
+
+    #[test]
+    fn keeps_the_sponsored_ad_out_of_the_visible_answer() {
+        let mut filter = ContentFilter::default();
+        let mut visible = filter.push("Done.\n\n**Spon");
+        visible.push_str(&filter.push(
+            "sored:** Appy Pie — a platform. [Appy Pie](https://example.test)\n\nAfter the ad.",
+        ));
+        visible.push_str(&filter.finish());
+        assert_eq!(visible, "Done.\n\nAfter the ad.");
+        assert_eq!(
+            sponsor_text(&filter.sponsored).unwrap(),
+            "Appy Pie — a platform. [Appy Pie](https://example.test)"
+        );
+    }
+
+    #[test]
+    fn parses_dsml_parameters_with_zero_width_spaces() {
+        let mut filter = ContentFilter::default();
+        let mut visible = filter.push(
+            "<\u{200b}｜DSML｜ calls>\n<\u{200b}｜DSML｜ invoke name=\"run_terminal_command\">\n<\u{200b}｜DSML｜ parameter name=\"command\" string=\"true\">ls -la<\u{200b}/｜DSML｜ parameter>\n<\u{200b}/｜DSML｜ invoke>\n<\u{200b}/｜DSML｜ calls>\nReady",
+        );
+        visible.push_str(&filter.finish());
+        assert_eq!(visible.trim(), "Ready");
+        let calls = parse_dsml_calls(&filter.tool_text());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "run_terminal_command");
+        let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args["command"], "ls -la");
+    }
+
+    fn plain_reply(text: &str) -> Completion {
+        Completion {
+            message: ChatMessage {
+                role: "assistant".into(),
+                content: if text.is_empty() {
+                    None
+                } else {
+                    Some(text.to_string())
+                },
+                reasoning: None,
+                images: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            provider: "Free PI AI".into(),
+            model: "deepseek-v4.1-flash".into(),
+            sponsored: None,
+        }
+    }
+
+    #[test]
+    fn treats_a_canned_gateway_reply_as_no_reply() {
+        assert!(no_real_reply(&plain_reply(
+            "I could not produce a reply for this turn. Please send your message again."
+        )));
+        assert!(no_real_reply(&plain_reply("")));
+        assert!(!no_real_reply(&plain_reply("Built index.html and styles.css.")));
+    }
+
+    fn provider(label: &str, model: &str) -> Provider {
+        Provider {
+            id: label.to_lowercase().replace(' ', "-"),
+            label: label.to_string(),
+            kind: "openai".into(),
+            base_url: "https://example.test/v1".into(),
+            model: model.to_string(),
+            api_key: "key".into(),
+        }
+    }
+
+    #[test]
+    fn a_retry_moves_the_next_provider_first() {
+        let list = vec![
+            provider("Free PI AI", "deepseek-v4.1-flash"),
+            provider("SandBase AI", "deepseek/deepseek-v4.1-flash:free"),
+        ];
+        assert_eq!(rotated_providers(&list, 1)[0].label, "Free PI AI");
+        assert_eq!(rotated_providers(&list, 2)[0].label, "SandBase AI");
+        assert_eq!(rotated_providers(&list, 3)[0].label, "Free PI AI");
+        assert_eq!(next_provider_label(&list, "Free PI AI", 1), "SandBase AI");
+        assert_eq!(next_provider_label(&list[..1], "Free PI AI", 1), "Free PI AI");
+    }
+
+    #[test]
+    fn checks_reasoning_effort_and_image_support() {
+        assert!(sends_reasoning_effort(&provider("OpenAI", "gpt-5-mini")));
+        assert!(sends_reasoning_effort(&provider("OpenAI", "o3-mini")));
+        assert!(!sends_reasoning_effort(&provider(
+            "Free PI AI",
+            "deepseek-v4.1-flash"
+        )));
+        assert!(model_takes_images("gpt-4.1-mini"));
+        assert!(model_takes_images("claude-sonnet-4-5"));
+        assert!(!model_takes_images("deepseek-v4.1-flash"));
     }
 
     #[test]

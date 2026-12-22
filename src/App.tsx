@@ -16,7 +16,7 @@ import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SidePanel } from "./components/SidePanel";
 import type { PanelTab } from "./components/SidePanel";
-import { appendText, clearText, makeId, updateTool } from "./lib/format";
+import { appendReasoning, appendText, clearReasoning, clearText, makeId, updateTool } from "./lib/format";
 import { compactRuns } from "./lib/compact";
 import { buildHistory } from "./lib/history";
 import { loadChatMeta, saveChatMeta, type ChatMeta } from "./lib/chatMeta";
@@ -28,6 +28,7 @@ import type {
   AgentEvent,
   AgentTab,
   Attachment,
+  ChatItem,
   CloudState,
   ContextPath,
   DiffInfo,
@@ -528,11 +529,20 @@ export default function App() {
           );
           return;
 
+        case "reasoning":
+          setTabs((previous) =>
+            updateRun(previous, threadId, event.run_id, "", "", (run) => ({
+              ...run,
+              items: appendReasoning(run.items, event.run_id, event.delta),
+            })),
+          );
+          return;
+
         case "text_reset":
           setTabs((previous) =>
             updateRun(previous, threadId, event.run_id, "", "", (run) => ({
               ...run,
-              items: clearText(run.items, event.run_id),
+              items: clearReasoning(clearText(run.items, event.run_id)),
             })),
           );
           return;
@@ -707,6 +717,32 @@ export default function App() {
           );
           return;
 
+        case "question":
+          setTabs((previous) =>
+            updateRun(previous, threadId, event.run_id, "", "", (run) => ({
+              ...run,
+              items: [
+                ...run.items,
+                {
+                  kind: "question",
+                  id: event.id,
+                  questions: event.questions,
+                  pending: true,
+                },
+              ],
+            })),
+          );
+          return;
+
+        case "sponsored":
+          setTabs((previous) =>
+            updateRun(previous, threadId, event.run_id, "", "", (run) => ({
+              ...run,
+              items: [...run.items, { kind: "sponsored", id: makeId("ad"), text: event.text }],
+            })),
+          );
+          return;
+
         case "provider_notice": {
           const reason =
             event.reason.length > 240 ? `${event.reason.slice(0, 240)}…` : event.reason;
@@ -718,7 +754,10 @@ export default function App() {
                 {
                   kind: "notice",
                   id: makeId("notice"),
-                  text: `Switched from ${event.from} to ${event.to}: ${reason}`,
+                  text:
+                    event.from === event.to
+                      ? `${event.to}: ${reason}`
+                      : `Switched from ${event.from} to ${event.to}: ${reason}`,
                 },
               ],
             })),
@@ -1301,6 +1340,54 @@ export default function App() {
       }
     },
     [refreshTree],
+  );
+
+  const answerQuestion = useCallback(
+    async (
+      runId: string,
+      item: Extract<ChatItem, { kind: "question" }>,
+      answers: string[][],
+    ) => {
+      const tabId = activeTabIdRef.current;
+      if (!tabId) return;
+      const skipped = answers.every((list) => list.length === 0);
+      setTabs((previous) =>
+        previous.map((tab) =>
+          tab.id !== tabId
+            ? tab
+            : {
+                ...tab,
+                runs: tab.runs.map((run) =>
+                  run.id !== runId
+                    ? run
+                    : {
+                        ...run,
+                        items: run.items.map((entry) =>
+                          entry.kind === "question" && entry.id === item.id
+                            ? { ...entry, pending: false, skipped, answers }
+                            : entry,
+                        ),
+                      },
+                ),
+              },
+        ),
+      );
+      try {
+        await invoke("answer_question", {
+          id: item.id,
+          answers: {
+            skipped,
+            answers: item.questions.map((question, index) => ({
+              question: question.question,
+              answers: answers[index] ?? [],
+            })),
+          },
+        });
+      } catch {
+        // The run ended before the answer arrived.
+      }
+    },
+    [],
   );
 
   const acceptDiff = useCallback((tab: DiffTab) => {
@@ -2127,6 +2214,9 @@ export default function App() {
                   onRemoveAttachment={removeAttachment}
                   onOpenDiff={openDiff}
                   onOpenArtifact={(path) => void openFile(path)}
+                  onAnswerQuestion={(runId, item, answers) =>
+                    void answerQuestion(runId, item, answers)
+                  }
                   onSend={sendPrompt}
                   onQueue={queueMessage}
                   onSendNow={sendNow}

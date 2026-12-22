@@ -20,6 +20,8 @@ const MAX_OUTPUT_IN_MESSAGE: usize = 48_000;
 /// A subagent reads and reports; it never edits, so one level is enough.
 const MAX_SUBAGENT_STEPS: usize = 30;
 const MAX_CONTEXT_FINDER_ROUNDS: usize = 8;
+/// The Planner may read the code its plan touches, for a few rounds.
+const MAX_PLANNER_ROUNDS: usize = 4;
 /// A project with this many files or fewer needs no Context Finder step: the
 /// Editor gets the whole file list in its prompt.
 const SMALL_PROJECT_FILES: usize = 40;
@@ -27,6 +29,12 @@ const SMALL_PROJECT_FILES: usize = 40;
 /// conversation may use before older steps are compacted into notes. One
 /// token is about three characters.
 const COMPACT_SHARE: usize = 60;
+/// The reminder sent when the Editor stops without a tool call.
+const NUDGE_PROMPT: &str = "<system_reminder>You stopped without calling a tool. To finish, call \
+end_turn with your final message. If any of the request is still undone — or you asked the user \
+to confirm or pick something you can decide yourself — pick the obvious default, say what you \
+chose in one line, and call the tools now. Do not end with a question or an A, B, C menu. If the \
+work is done, call end_turn with the final message and no question.</system_reminder>";
 /// Char budgets for chat memory. One token is about four characters.
 const MAX_HISTORY_CHARS: usize = 48_000;
 const RECENT_HISTORY_CHARS: usize = 16_000;
@@ -59,12 +67,31 @@ pub enum AgentEvent {
         run_id: String,
         delta: String,
     },
+    /// Thinking text of a reasoning model. The chat shows it apart from the
+    /// answer, in a collapsed block.
+    Reasoning {
+        run_id: String,
+        delta: String,
+    },
     TextReset {
         run_id: String,
     },
     Plan {
         run_id: String,
         plan: String,
+    },
+    /// The ad an ad-supported gateway put in the reply. The message text no
+    /// longer has it; the chat shows it in its own banner.
+    Sponsored {
+        run_id: String,
+        text: String,
+    },
+    /// The Editor is waiting for the user's answer. The answer comes back as
+    /// the tool result, and the turn keeps going.
+    Question {
+        run_id: String,
+        id: String,
+        questions: Value,
     },
     ToolCall {
         run_id: String,
@@ -255,7 +282,7 @@ async fn run_pipeline(
         bail!("No provider is ready. Open Settings and add a key, or use a local model.");
     }
     let cancel = get_cancel(state, run_id).await?;
-    let client = LlmClient::new(settings.temperature);
+    let client = LlmClient::new(settings.temperature, settings.reasoning_effort.clone());
     let turn_id = uuid::Uuid::new_v4().to_string();
     let history = prepare_history(&client, &providers, history, &cancel).await;
     // A greeting or a general question needs no file survey. Route the message
@@ -301,7 +328,8 @@ async fn run_pipeline(
     // 2. Planner
     emit_step(app, thread_id, run_id, "planner", "started", None);
     let plan = run_planner(
-        &client, &providers, root, prompt, &history, &context, &rules, &cancel,
+        app, state, &client, &providers, root, run_id, thread_id, &turn_id, prompt, &history,
+        &context, &rules, &hook_view, &cancel,
     )
     .await?;
     emit_step(
@@ -419,7 +447,7 @@ async fn run_review(
         bail!("No provider is ready. Open Settings and add a key, or use a local model.");
     }
     let cancel = get_cancel(state, run_id).await?;
-    let client = LlmClient::new(settings.temperature);
+    let client = LlmClient::new(settings.temperature, settings.reasoning_effort.clone());
     let turn_id = uuid::Uuid::new_v4().to_string();
     let rules = project_rules(root, state).await;
     let history = prepare_history(&client, &providers, history, &cancel).await;
@@ -573,6 +601,14 @@ async fn run_chat(
                     delta,
                 },
             ),
+            StreamSignal::Reasoning(delta) => emit(
+                app,
+                thread_id,
+                AgentEvent::Reasoning {
+                    run_id: run_id.to_string(),
+                    delta,
+                },
+            ),
             StreamSignal::ProviderSwitch { from, to, reason } => {
                 emit(
                     app,
@@ -594,6 +630,16 @@ async fn run_chat(
             }
         })
         .await?;
+    if let Some(ad) = &completion.sponsored {
+        emit(
+            app,
+            thread_id,
+            AgentEvent::Sponsored {
+                run_id: run_id.to_string(),
+                text: ad.clone(),
+            },
+        );
+    }
     let summary = completion.message.content.unwrap_or_default();
     emit_step(app, thread_id, run_id, "chat", "finished", None);
     finish(
@@ -652,7 +698,7 @@ async fn run_context_finder(
             break;
         }
         for call in calls {
-            let (output, _) = execute_tool(
+            let (output, _, _) = execute_tool(
                 app,
                 state,
                 root,
@@ -683,14 +729,21 @@ async fn run_context_finder(
     Ok(clip(&last_text, 12_000))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_planner(
+    app: &AppHandle,
+    state: &Arc<AppState>,
     client: &LlmClient,
     providers: &[Provider],
     root: &Path,
+    run_id: &str,
+    thread_id: &str,
+    turn_id: &str,
     prompt: &str,
     history: &str,
     context: &str,
     rules: &Option<ProjectRules>,
+    hook_view: &hooks::HookView,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String> {
     let mut system = PLANNER_PROMPT.to_string();
@@ -701,8 +754,19 @@ async fn run_planner(
             clip(&rules.content, 8_000)
         ));
     }
+    // The Planner may read the code, but it changes nothing: no editor tools,
+    // no todos and no shell.
+    let tools: Vec<Value> = tools::read_only_definitions()
+        .into_iter()
+        .filter(|definition| {
+            !matches!(
+                definition["function"]["name"].as_str(),
+                Some("write_todos") | Some("end_turn")
+            )
+        })
+        .collect();
     let (files, total) = tools::tree_text(root, 8_000, 300);
-    let messages = vec![
+    let mut messages = vec![
         ChatMessage::system(system),
         ChatMessage::user(format!(
             "Project folder: {}\n\n{}\n\n# Project files ({total} files)\n{files}\n\nContext pack:\n{}",
@@ -711,8 +775,46 @@ async fn run_planner(
             context
         )),
     ];
-    let completion = client.complete(providers, &messages, &[], cancel).await?;
-    let plan = completion.message.content.unwrap_or_default();
+    let mut plan = String::new();
+    for _ in 0..MAX_PLANNER_ROUNDS {
+        if cancel.load(Ordering::SeqCst) {
+            bail!(llm_client::CANCELLED);
+        }
+        let completion = client.complete(providers, &messages, &tools, cancel).await?;
+        if let Some(text) = &completion.message.content {
+            if !text.trim().is_empty() {
+                plan = text.clone();
+            }
+        }
+        messages.push(completion.message.clone());
+        let calls = completion.message.tool_calls.clone().unwrap_or_default();
+        if calls.is_empty() {
+            break;
+        }
+        for call in calls {
+            let (output, _, _) = execute_tool(
+                app,
+                state,
+                root,
+                run_id,
+                thread_id,
+                turn_id,
+                false,
+                hook_view,
+                &[],
+                client,
+                providers,
+                &call,
+                cancel,
+            )
+            .await;
+            messages.push(ChatMessage::tool_result(
+                &call.id,
+                &call.function.name,
+                output,
+            ));
+        }
+    }
     if plan.trim().is_empty() {
         return Ok("1. Read the request and make the smallest correct change.".to_string());
     }
@@ -803,9 +905,18 @@ async fn run_editor(
     let mut finished = false;
     let mut nudges = 0usize;
 
-    for _ in 0..MAX_EDITOR_STEPS {
+    for step in 0..MAX_EDITOR_STEPS {
         if cancel.load(Ordering::SeqCst) {
             bail!(llm_client::CANCELLED);
+        }
+        // Near the step limit, tell the model how many steps are left so it
+        // wraps up the most important work first.
+        let steps_left = MAX_EDITOR_STEPS - step;
+        if steps_left <= 15 && steps_left % 5 == 0 {
+            messages.push(ChatMessage::user(format!(
+                "<system_reminder>Only {steps_left} steps are left in this turn. Finish the most \
+important work first, then write the final message.</system_reminder>"
+            )));
         }
 
         // Keep this turn inside the model's context window: older steps
@@ -821,6 +932,14 @@ async fn run_editor(
                     app,
                     thread_id,
                     AgentEvent::TextDelta {
+                        run_id: run_id.to_string(),
+                        delta,
+                    },
+                ),
+                StreamSignal::Reasoning(delta) => emit(
+                    app,
+                    thread_id,
+                    AgentEvent::Reasoning {
                         run_id: run_id.to_string(),
                         delta,
                     },
@@ -847,6 +966,16 @@ async fn run_editor(
             })
             .await?;
 
+        if let Some(ad) = &completion.sponsored {
+            emit(
+                app,
+                thread_id,
+                AgentEvent::Sponsored {
+                    run_id: run_id.to_string(),
+                    text: ad.clone(),
+                },
+            );
+        }
         provider = completion.provider.clone();
         model = completion.model.clone();
         if let Some(text) = &completion.message.content {
@@ -858,24 +987,63 @@ async fn run_editor(
 
         let calls = completion.message.tool_calls.clone().unwrap_or_default();
         if calls.is_empty() {
-            // A message without a tool call ends the turn. When the model
-            // only asked a question or announced its next step and no file
-            // has changed yet, nudge it once to do the work.
-            if !read_only && diffs.is_empty() && nudges == 0 && needs_push(&summary) {
+            eprintln!(
+                "[editor] stop: nudges={} needs_push={} reply_chars={}",
+                nudges,
+                needs_push(&summary),
+                summary.chars().count()
+            );
+            // A reply with no tool call did not finish the turn. If it asks
+            // the user something, offers an A/B/C menu or only announces the
+            // next step, nudge the model to pick the obvious default and keep
+            // going (or to call end_turn with the final message).
+            if !read_only && nudges < 3 && needs_push(&summary) {
                 nudges += 1;
-                messages.push(ChatMessage::user(
-                    "<system_reminder>You stopped without calling a tool and no file has changed yet. \
-A message without a tool call ends your turn, so nothing runs after it. Make a reasonable choice \
-and call the tools now. Do not end with a question unless you are truly blocked.</system_reminder>",
-                ));
+                eprintln!("[editor] nudge sent");
+                messages.push(ChatMessage::user(NUDGE_PROMPT));
                 continue;
             }
             finished = true;
             break;
         }
 
+        let had_text = completion
+            .message
+            .content
+            .as_deref()
+            .map(|text| !text.trim().is_empty())
+            .unwrap_or(false);
+        let mut ended = false;
         for call in calls {
-            let (output, diff) = execute_tool(
+            if call.function.name == "end_turn" {
+                let args: Value = serde_json::from_str(&call.function.arguments)
+                    .unwrap_or_else(|_| json!({ "message": call.function.arguments }));
+                let message = args
+                    .get("message")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !message.is_empty() && !had_text {
+                    emit(
+                        app,
+                        thread_id,
+                        AgentEvent::TextDelta {
+                            run_id: run_id.to_string(),
+                            delta: message.clone(),
+                        },
+                    );
+                    summary = message;
+                }
+                messages.push(ChatMessage::tool_result(
+                    &call.id,
+                    "end_turn",
+                    "The turn is finished.".to_string(),
+                ));
+                ended = true;
+                continue;
+            }
+            let (output, diff, images) = execute_tool(
                 app,
                 state,
                 root,
@@ -894,11 +1062,32 @@ and call the tools now. Do not end with a question unless you are truly blocked.
             if let Some(diff) = diff {
                 diffs.push(diff);
             }
-            messages.push(ChatMessage::tool_result(
-                &call.id,
-                &call.function.name,
-                output,
-            ));
+            if images.is_empty() {
+                messages.push(ChatMessage::tool_result(
+                    &call.id,
+                    &call.function.name,
+                    output,
+                ));
+            } else if llm_client::model_takes_images(&model) {
+                messages.push(ChatMessage::tool_result_with_images(
+                    &call.id,
+                    &call.function.name,
+                    output,
+                    images,
+                ));
+            } else {
+                messages.push(ChatMessage::tool_result(
+                    &call.id,
+                    &call.function.name,
+                    format!(
+                        "{output}\n(Images were read, but this model cannot look at images.)"
+                    ),
+                ));
+            }
+        }
+        if ended {
+            finished = true;
+            break;
         }
     }
 
@@ -915,20 +1104,69 @@ and call the tools now. Do not end with a question unless you are truly blocked.
 }
 
 /// The model stopped without a tool call. A reply that asks the user a
-/// question or promises work it has not done yet is the usual case.
+/// question, offers options (A, B, C), announces the next step ("Now the app
+/// logic…") or promises work it has not done yet is the usual case: the task
+/// is probably not finished. Markdown marks and backticks are ignored, so
+/// "**A)** …" counts as an option.
 fn needs_push(summary: &str) -> bool {
     let text = summary.trim();
     if text.is_empty() {
         return true;
     }
+    if looks_like_an_announcement(text) {
+        return true;
+    }
     let count = text.chars().count();
-    let tail: String = text.chars().skip(count.saturating_sub(280)).collect();
-    let lower = tail.to_lowercase();
-    tail.contains('?')
-        || lower.contains("let me know")
-        || lower.contains("would you like")
-        || lower.contains("i'll start")
-        || lower.contains("i will start")
+    let tail: String = text.chars().skip(count.saturating_sub(700)).collect();
+    let plain = tail.replace(['*', '_', '`'], "").to_lowercase();
+    plain.contains('?')
+        || plain.contains("let me know")
+        || plain.contains("would you like")
+        || plain.contains("say a")
+        || plain.contains("say the word")
+        || plain.contains("shall i")
+        || plain.contains("should i")
+        || plain.contains("do you want")
+        || plain.contains("want me to")
+        || plain.contains("unless you say")
+        || plain.contains("i'd take")
+        || plain.contains("i'd pick")
+        || plain.contains("i'd go with")
+        || plain.contains("please confirm")
+        || (plain.contains("a) ") && plain.contains("b) "))
+        || plain.contains("i'll start")
+        || plain.contains("i will start")
+}
+
+/// A short note that only says what comes next ("Now the app logic…",
+/// "Shell and styles are in place. Now the app logic — …"), not a finished
+/// answer. The last sentence is checked too, since a reply often wraps a
+/// short progress note around it.
+fn looks_like_an_announcement(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.chars().count() > 600 {
+        return false;
+    }
+    if trimmed.ends_with(':') {
+        return true;
+    }
+    let phrases = [
+        "now ", "now,", "next", "let me", "let's ", "i'll ", "i will ", "time to ",
+        "running ", "writing ", "creating ", "building ", "starting ", "moving on",
+    ];
+    let last_line = trimmed
+        .rsplit('\n')
+        .map(str::trim)
+        .find(|part| !part.is_empty())
+        .unwrap_or("");
+    let last_sentence = last_line.rsplit(". ").next().unwrap_or(last_line).trim();
+    [trimmed, last_sentence].iter().any(|part| {
+        let lower = part.to_lowercase();
+        phrases.iter().any(|phrase| lower.starts_with(phrase))
+    })
 }
 
 fn messages_chars(messages: &[ChatMessage]) -> usize {
@@ -1114,7 +1352,7 @@ async fn execute_tool(
     providers: &[Provider],
     call: &ToolCall,
     cancel: &Arc<AtomicBool>,
-) -> (String, Option<DiffInfo>) {
+) -> (String, Option<DiffInfo>, Vec<ImagePart>) {
     let args: Value = serde_json::from_str(&call.function.arguments)
         .unwrap_or_else(|_| json!({ "__raw": call.function.arguments }));
     let name = call.function.name.clone();
@@ -1157,10 +1395,13 @@ async fn execute_tool(
                 output: output.clone(),
             },
         );
-        return (output, None);
+        return (output, None, Vec::new());
     }
 
-    let (ok, text, diff) = if name.starts_with("freepi_") {
+    let mut images: Vec<ImagePart> = Vec::new();
+    let (ok, text, diff) = if name == "ask_user" {
+        ask_user(app, state, run_id, thread_id, &args, cancel).await
+    } else if name.starts_with("freepi_") {
         // Some gateways (Freepi) add their own tools to the model's habits.
         // A plan note is shown and the turn keeps going.
         let note = args
@@ -1283,6 +1524,7 @@ async fn execute_tool(
                 },
             );
         }
+        images = outcome.images;
         (outcome.ok, outcome.output, outcome.diff)
     };
 
@@ -1325,7 +1567,116 @@ async fn execute_tool(
         }
     }
 
-    (output, diff)
+    (output, diff, images)
+}
+
+/// Ask the user a question and wait for the answer. The answer comes back as
+/// the tool result, so the same turn keeps going after the user replies.
+async fn ask_user(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    run_id: &str,
+    thread_id: &str,
+    args: &Value,
+    cancel: &Arc<AtomicBool>,
+) -> (bool, String, Option<DiffInfo>) {
+    let questions: Vec<Value> = args
+        .get("questions")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|item| {
+            item.get("question")
+                .and_then(|value| value.as_str())
+                .map(|text| !text.trim().is_empty())
+                .unwrap_or(false)
+        })
+        .collect();
+    if questions.is_empty() {
+        return (
+            false,
+            "ask_user needs a `questions` list with at least one question.".to_string(),
+            None,
+        );
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let (sender, mut receiver) = tokio::sync::oneshot::channel();
+    state.answers.lock().await.insert(id.clone(), sender);
+    emit(
+        app,
+        thread_id,
+        AgentEvent::Question {
+            run_id: run_id.to_string(),
+            id: id.clone(),
+            questions: Value::Array(questions),
+        },
+    );
+    let answer = loop {
+        tokio::select! {
+            answer = &mut receiver => break answer.ok(),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                if cancel.load(Ordering::SeqCst) {
+                    state.answers.lock().await.remove(&id);
+                    break None;
+                }
+            }
+        }
+    };
+    match answer {
+        Some(answer) => (true, question_answer_text(&answer), None),
+        None => (
+            false,
+            "The user did not answer before the run stopped.".to_string(),
+            None,
+        ),
+    }
+}
+
+/// The tool result for an answered or skipped question.
+fn question_answer_text(answer: &Value) -> String {
+    if answer
+        .get("skipped")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+    {
+        return "The user skipped the questions. Pick a reasonable option yourself and continue."
+            .to_string();
+    }
+    let mut out = String::from("The user answered:");
+    let entries = answer.get("answers").and_then(|value| value.as_array());
+    let Some(entries) = entries else {
+        return "The user gave no answer. Pick a reasonable option yourself and continue."
+            .to_string();
+    };
+    if entries.is_empty() {
+        return "The user gave no answer. Pick a reasonable option yourself and continue."
+            .to_string();
+    }
+    for entry in entries {
+        let question = entry
+            .get("question")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let picked: Vec<String> = entry
+            .get("answers")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let text = if picked.is_empty() {
+            "(no answer)".to_string()
+        } else {
+            picked.join(", ")
+        };
+        out.push_str(&format!("\n- {question} -> {text}"));
+    }
+    out.push_str("\nContinue the work now. Do not ask the same question again.");
+    out
 }
 
 /// A fresh read-only run for one small task. It returns a short report to the
@@ -1449,6 +1800,7 @@ fn read_rules_dir(root: &Path) -> Option<ProjectRules> {
         "SHAURYA.md",
         "AGENTS.md",
         "CLAUDE.md",
+        ".knowledge.md",
         "shaurya.md",
         "agents.md",
         "claude.md",
@@ -1769,5 +2121,47 @@ mod tests {
         let out = tail_clip(&text, 10);
         assert!(out.ends_with("END"));
         assert!(out.chars().count() <= 11);
+    }
+
+    #[test]
+    fn an_option_menu_counts_as_unfinished_work() {
+        assert!(needs_push(
+            "I built the layout.\n\nA) Keep placeholders\nB) Use real photos\nSay A, B or C."
+        ));
+        assert!(needs_push("Should I wire the contact form to a service?"));
+        assert!(needs_push(
+            "Now the app logic — state, storage, views, modals and the drag-and-drop pipeline."
+        ));
+        assert!(needs_push(
+            "Now the app logic.No libraries are involved here, so there is no third-party tool or service to pick."
+        ));
+        assert!(needs_push(
+            "Shell and styles are in place. Now the app logic — store first, then views, forms and drag & drop."
+        ));
+        assert!(needs_push("Running the final checks now."));
+        assert!(needs_push(
+            "Which admin login should I create for Filament admin?\n\n**A)** admin@expressionsphotobooth.com with password admin\n**B)** a random strong password\n**C)** your own email and password.\n\nI'd take **A** — simplest to log in with on localhost."
+        ));
+        assert!(!needs_push("Built index.html and styles.css. Both are checked."));
+        assert!(!needs_push(
+            "Created index.html, styles.css and app.js, and checked them with node --check."
+        ));
+    }
+
+    #[test]
+    fn a_question_answer_becomes_a_tool_result() {
+        let answer = json!({
+            "skipped": false,
+            "answers": [
+                { "question": "Which city?", "answers": ["Pune"] },
+                { "question": "Which pages?", "answers": ["Home", "Contact"] }
+            ]
+        });
+        let text = question_answer_text(&answer);
+        assert!(text.starts_with("The user answered:"));
+        assert!(text.contains("- Which city? -> Pune"));
+        assert!(text.contains("- Which pages? -> Home, Contact"));
+        let skipped = question_answer_text(&json!({ "skipped": true }));
+        assert!(skipped.contains("skipped"));
     }
 }
