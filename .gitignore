@@ -1,0 +1,14 @@
+node_modules
+dist
+src-tauri/target
+src-tauri/gen
+.DS_Store
+*.log
+tools/bin
+
+# Secrets (keep out of git)
+tools/cloud/db-pass.json
+tools/cloud/keys.json
+tools/cloud/owner-login.json
+tools/license/private-key.pem
+tools/release/updater.key

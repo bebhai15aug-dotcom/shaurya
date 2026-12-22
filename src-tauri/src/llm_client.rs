@@ -1,0 +1,1755 @@
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use crate::config::Settings;
+
+pub const CANCELLED: &str = "Run cancelled.";
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+/// One image the user attached. Data is base64 with no data URL prefix.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImagePart {
+    pub media_type: String,
+    pub data: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: Option<String>,
+    /// Reasoning of a reasoning model (`reasoning_content`). It is sent back
+    /// with the assistant message, so the next step keeps its thinking.
+    #[serde(skip)]
+    pub reasoning: Option<String>,
+    /// Images travel as content parts, so the request body is built by
+    /// `openai_messages` and `anthropic_messages`, never from this struct.
+    #[serde(skip)]
+    pub images: Vec<ImagePart>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn system(text: impl Into<String>) -> Self {
+        Self {
+            role: "system".into(),
+            content: Some(text.into()),
+            reasoning: None,
+            images: Vec::new(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn user(text: impl Into<String>) -> Self {
+        Self {
+            role: "user".into(),
+            content: Some(text.into()),
+            reasoning: None,
+            images: Vec::new(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    /// A user message with text and images together.
+    pub fn user_with_images(text: impl Into<String>, images: Vec<ImagePart>) -> Self {
+        Self {
+            role: "user".into(),
+            content: Some(text.into()),
+            reasoning: None,
+            images,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn tool_result(id: &str, name: &str, content: String) -> Self {
+        Self {
+            role: "tool".into(),
+            content: Some(content),
+            reasoning: None,
+            images: Vec::new(),
+            tool_calls: None,
+            tool_call_id: Some(id.to_string()),
+            name: Some(name.to_string()),
+        }
+    }
+}
+
+/// Build the OpenAI chat-completions message list. A message with images
+/// sends an array of content parts; every other message sends a string.
+/// With `replay_reasoning`, a DeepSeek model gets its earlier thinking back
+/// (`reasoning_content`), and tool-call messages after the last user turn
+/// always carry the field, which some DeepSeek endpoints require.
+fn openai_messages(messages: &[ChatMessage], replay_reasoning: bool) -> Vec<Value> {
+    let last_user = messages.iter().rposition(|message| message.role == "user").unwrap_or(0);
+    messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            let mut out = serde_json::Map::new();
+            out.insert("role".into(), json!(message.role));
+
+            if message.images.is_empty() {
+                out.insert(
+                    "content".into(),
+                    match &message.content {
+                        Some(text) => json!(text),
+                        None => Value::Null,
+                    },
+                );
+            } else {
+                let mut parts: Vec<Value> = Vec::new();
+                if let Some(text) = &message.content {
+                    if !text.trim().is_empty() {
+                        parts.push(json!({ "type": "text", "text": text }));
+                    }
+                }
+                for image in &message.images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!(
+                                "data:{};base64,{}",
+                                image.media_type, image.data
+                            )
+                        }
+                    }));
+                }
+                out.insert("content".into(), Value::Array(parts));
+            }
+
+            if let Some(calls) = &message.tool_calls {
+                out.insert("tool_calls".into(), json!(calls));
+            }
+            if let Some(id) = &message.tool_call_id {
+                out.insert("tool_call_id".into(), json!(id));
+            }
+            if let Some(name) = &message.name {
+                out.insert("name".into(), json!(name));
+            }
+            if replay_reasoning && message.role == "assistant" {
+                if let Some(reasoning) = &message.reasoning {
+                    out.insert("reasoning_content".into(), json!(reasoning));
+                } else if index > last_user
+                    && message
+                        .tool_calls
+                        .as_ref()
+                        .map(|calls| !calls.is_empty())
+                        .unwrap_or(false)
+                {
+                    out.insert("reasoning_content".into(), json!(""));
+                }
+            }
+            Value::Object(out)
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+pub struct Provider {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+pub struct Completion {
+    pub message: ChatMessage,
+    pub provider: String,
+    pub model: String,
+}
+
+pub enum StreamSignal {
+    Delta(String),
+    ProviderSwitch {
+        from: String,
+        to: String,
+        reason: String,
+    },
+}
+
+#[derive(Default)]
+struct ToolCallAccumulator {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+pub struct LlmClient {
+    http: reqwest::Client,
+    temperature: f64,
+    failovers: AtomicU64,
+    prompt_tokens: AtomicU64,
+    completion_tokens: AtomicU64,
+}
+
+impl LlmClient {
+    pub fn new(temperature: f64) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(600))
+            .user_agent("Shaurya/0.1 (macOS)")
+            .build()
+            .unwrap_or_default();
+        Self {
+            http,
+            temperature,
+            failovers: AtomicU64::new(0),
+            prompt_tokens: AtomicU64::new(0),
+            completion_tokens: AtomicU64::new(0),
+        }
+    }
+
+    pub fn failovers(&self) -> u64 {
+        self.failovers.load(Ordering::SeqCst)
+    }
+
+    pub fn total_usage(&self) -> Usage {
+        let prompt_tokens = self.prompt_tokens.load(Ordering::SeqCst);
+        let completion_tokens = self.completion_tokens.load(Ordering::SeqCst);
+        Usage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+        }
+    }
+
+    fn record_usage(&self, usage: &Usage) {
+        self.prompt_tokens
+            .fetch_add(usage.prompt_tokens, Ordering::SeqCst);
+        self.completion_tokens
+            .fetch_add(usage.completion_tokens, Ordering::SeqCst);
+    }
+
+    /// Streaming chat completion. Text deltas and provider switches go to the
+    /// caller through `on_signal`. Both OpenAI-compatible and Anthropic
+    /// endpoints are supported.
+    pub async fn stream_chat(
+        &self,
+        providers: &[Provider],
+        messages: &[ChatMessage],
+        tools: &[Value],
+        cancel: &AtomicBool,
+        mut on_signal: impl FnMut(StreamSignal) + Send,
+    ) -> Result<Completion> {
+        let (response, provider) = {
+            let mut on_switch = |from: &str, to: &str, reason: &str| {
+                on_signal(StreamSignal::ProviderSwitch {
+                    from: from.to_string(),
+                    to: to.to_string(),
+                    reason: reason.to_string(),
+                });
+            };
+            self.send(providers, messages, tools, true, cancel, &mut on_switch)
+                .await?
+        };
+
+        if provider.kind == "anthropic" {
+            self.read_anthropic_stream(response, &provider, cancel, &mut on_signal)
+                .await
+        } else {
+            self.read_openai_stream(response, &provider, cancel, &mut on_signal)
+                .await
+        }
+    }
+
+    async fn read_openai_stream<F>(
+        &self,
+        response: reqwest::Response,
+        provider: &Provider,
+        cancel: &AtomicBool,
+        on_signal: &mut F,
+    ) -> Result<Completion>
+    where
+        F: FnMut(StreamSignal) + Send,
+    {
+        let mut stream = response.bytes_stream();
+        let mut buffer = String::new();
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut filter = ContentFilter::default();
+        let mut calls: BTreeMap<usize, ToolCallAccumulator> = BTreeMap::new();
+        let mut usage = Usage::default();
+        let mut done = false;
+
+        'read: while let Some(chunk) = stream.next().await {
+            if cancel.load(Ordering::SeqCst) {
+                bail!(CANCELLED);
+            }
+            let bytes = chunk.context("Network error while reading the model response.")?;
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+
+            while let Some(position) = buffer.find('\n') {
+                let line: String = buffer.drain(..=position).collect();
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    done = true;
+                    break 'read;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                if let Some(error) = value.get("error") {
+                    bail!("Provider error: {}", error_message(error));
+                }
+                if let Some(raw_usage) = value.get("usage") {
+                    if !raw_usage.is_null() {
+                        usage = parse_usage(raw_usage);
+                    }
+                }
+                let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
+                    continue;
+                };
+                let Some(delta) = choice.get("delta") else {
+                    continue;
+                };
+                for key in ["reasoning_content", "reasoning"] {
+                    if let Some(text) = delta.get(key).and_then(|v| v.as_str()) {
+                        if !text.is_empty() {
+                            reasoning.push_str(text);
+                        }
+                    }
+                }
+                if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
+                    if !text.is_empty() {
+                        let visible = filter.push(text);
+                        if !visible.is_empty() {
+                            content.push_str(&visible);
+                            on_signal(StreamSignal::Delta(visible));
+                        }
+                    }
+                }
+                if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                    for call in tool_calls {
+                        let index = call
+                            .get("index")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as usize;
+                        let acc = calls.entry(index).or_default();
+                        if let Some(id) = call.get("id").and_then(|v| v.as_str()) {
+                            if !id.is_empty() {
+                                acc.id = id.to_string();
+                            }
+                        }
+                        if let Some(name) = call
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|v| v.as_str())
+                        {
+                            if !name.is_empty() && acc.name.is_empty() {
+                                acc.name = name.to_string();
+                            }
+                        }
+                        if let Some(args) = call
+                            .get("function")
+                            .and_then(|f| f.get("arguments"))
+                            .and_then(|v| v.as_str())
+                        {
+                            acc.arguments.push_str(args);
+                        }
+                    }
+                }
+            }
+        }
+
+        let tail = filter.finish();
+        if !tail.is_empty() {
+            content.push_str(&tail);
+            on_signal(StreamSignal::Delta(tail));
+        }
+        let thinking = without_dsml(&filter.thinking);
+        if !thinking.is_empty() {
+            if !reasoning.is_empty() {
+                reasoning.push('\n');
+            }
+            reasoning.push_str(&thinking);
+        }
+        // A raw DSML tool call in the text (FreePi / DeepSeek templates) is a
+        // real tool call. Parse it when the provider sent no `tool_calls`.
+        let mut tool_calls = finish_tool_calls(calls);
+        if tool_calls.is_none() {
+            let raw = parse_dsml_calls(&filter.tool_text());
+            if !raw.is_empty() {
+                tool_calls = Some(raw);
+            }
+        }
+
+        if !done && content.trim().is_empty() && tool_calls.is_none() {
+            bail!("The model returned an empty response. Check the model name and the API key.");
+        }
+        if content.trim().is_empty() && tool_calls.is_none() {
+            bail!("The model returned no text and no tool call.");
+        }
+
+        self.record_usage(&usage);
+        Ok(Completion {
+            message: ChatMessage {
+                role: "assistant".into(),
+                content: if content.trim().is_empty() {
+                    None
+                } else {
+                    Some(content)
+                },
+                reasoning: if reasoning.trim().is_empty() {
+                    None
+                } else {
+                    Some(reasoning)
+                },
+                images: Vec::new(),
+                tool_calls,
+                tool_call_id: None,
+                name: None,
+            },
+            provider: provider.label.clone(),
+            model: provider.model.clone(),
+        })
+    }
+
+    async fn read_anthropic_stream<F>(
+        &self,
+        response: reqwest::Response,
+        provider: &Provider,
+        cancel: &AtomicBool,
+        on_signal: &mut F,
+    ) -> Result<Completion>
+    where
+        F: FnMut(StreamSignal) + Send,
+    {
+        let mut stream = response.bytes_stream();
+        let mut buffer = String::new();
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut calls: BTreeMap<usize, ToolCallAccumulator> = BTreeMap::new();
+        let mut usage = Usage::default();
+        let mut done = false;
+
+        'read: while let Some(chunk) = stream.next().await {
+            if cancel.load(Ordering::SeqCst) {
+                bail!(CANCELLED);
+            }
+            let bytes = chunk.context("Network error while reading the model response.")?;
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+
+            while let Some(position) = buffer.find('\n') {
+                let line: String = buffer.drain(..=position).collect();
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    done = true;
+                    break 'read;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                match value.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                    "error" => {
+                        let error = value.get("error").cloned().unwrap_or(Value::Null);
+                        bail!("Provider error: {}", error_message(&error));
+                    }
+                    "message_start" => {
+                        if let Some(raw) = value
+                            .get("message")
+                            .and_then(|message| message.get("usage"))
+                        {
+                            usage = parse_anthropic_usage(raw, usage.completion_tokens);
+                        }
+                    }
+                    "content_block_start" => {
+                        let index = value
+                            .get("index")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as usize;
+                        let Some(block) = value.get("content_block") else {
+                            continue;
+                        };
+                        match block.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                            "text" => {
+                                if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                                    if !text.is_empty() {
+                                        content.push_str(text);
+                                        on_signal(StreamSignal::Delta(text.to_string()));
+                                    }
+                                }
+                            }
+                            "thinking" => {
+                                if let Some(text) = block.get("thinking").and_then(|v| v.as_str()) {
+                                    if !text.is_empty() {
+                                        reasoning.push_str(text);
+                                    }
+                                }
+                            }
+                            "tool_use" => {
+                                let acc = calls.entry(index).or_default();
+                                acc.id = block
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                acc.name = block
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                            }
+                            _ => {}
+                        }
+                    }
+                    "content_block_delta" => {
+                        let index = value
+                            .get("index")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as usize;
+                        let Some(delta) = value.get("delta") else {
+                            continue;
+                        };
+                        match delta.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                            "text_delta" => {
+                                if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
+                                    if !text.is_empty() {
+                                        content.push_str(text);
+                                        on_signal(StreamSignal::Delta(text.to_string()));
+                                    }
+                                }
+                            }
+                            "thinking_delta" => {
+                                if let Some(text) = delta.get("thinking").and_then(|v| v.as_str()) {
+                                    if !text.is_empty() {
+                                        reasoning.push_str(text);
+                                    }
+                                }
+                            }
+                            "input_json_delta" => {
+                                if let Some(fragment) =
+                                    delta.get("partial_json").and_then(|v| v.as_str())
+                                {
+                                    let acc = calls.entry(index).or_default();
+                                    acc.arguments.push_str(fragment);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    "message_delta" => {
+                        if let Some(raw) = value.get("usage") {
+                            usage = parse_anthropic_usage(raw, usage.completion_tokens);
+                        }
+                    }
+                    "message_stop" => {
+                        done = true;
+                        break 'read;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !done && content.trim().is_empty() && calls.is_empty() {
+            bail!("The model returned an empty response. Check the model name and the API key.");
+        }
+        if content.trim().is_empty() && calls.is_empty() {
+            bail!("The model returned no text and no tool call.");
+        }
+
+        self.record_usage(&usage);
+        let tool_calls = finish_tool_calls(calls);
+        Ok(Completion {
+            message: ChatMessage {
+                role: "assistant".into(),
+                content: if content.trim().is_empty() {
+                    None
+                } else {
+                    Some(content)
+                },
+                reasoning: if reasoning.trim().is_empty() {
+                    None
+                } else {
+                    Some(reasoning)
+                },
+                images: Vec::new(),
+                tool_calls,
+                tool_call_id: None,
+                name: None,
+            },
+            provider: provider.label.clone(),
+            model: provider.model.clone(),
+        })
+    }
+
+    /// Non-streaming completion, used by the planner, context finder and
+    /// diff reviewer so their overhead stays small.
+    pub async fn complete(
+        &self,
+        providers: &[Provider],
+        messages: &[ChatMessage],
+        tools: &[Value],
+        cancel: &AtomicBool,
+    ) -> Result<Completion> {
+        let (response, provider) = self
+            .send(providers, messages, tools, false, cancel, &mut |_, _, _| {})
+            .await?;
+
+        if provider.kind == "anthropic" {
+            self.parse_anthropic_complete(response, &provider).await
+        } else {
+            self.parse_openai_complete(response, &provider).await
+        }
+    }
+
+    async fn parse_openai_complete(
+        &self,
+        response: reqwest::Response,
+        provider: &Provider,
+    ) -> Result<Completion> {
+        let value: Value = response
+            .json()
+            .await
+            .context("The model returned a response that is not valid JSON.")?;
+        if let Some(error) = value.get("error") {
+            bail!("Provider error: {}", error_message(error));
+        }
+        let usage = value.get("usage").map(parse_usage).unwrap_or_default();
+        self.record_usage(&usage);
+        let message = value
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .ok_or_else(|| anyhow!("The model returned no message. Check the model name."))?;
+
+        let mut filter = ContentFilter::default();
+        let raw_content = read_content(message.get("content")).unwrap_or_default();
+        let visible = filter.push(&raw_content);
+        let mut content = format!("{visible}{}", filter.finish());
+        content = content.trim().to_string();
+        let mut reasoning = String::new();
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(text) = message.get(key).and_then(|v| v.as_str()) {
+                if !text.trim().is_empty() {
+                    reasoning.push_str(text);
+                }
+            }
+        }
+        let thinking = without_dsml(&filter.thinking);
+        if !thinking.is_empty() {
+            if !reasoning.is_empty() {
+                reasoning.push('\n');
+            }
+            reasoning.push_str(&thinking);
+        }
+        let mut tool_calls = message.get("tool_calls").and_then(parse_tool_calls);
+        if tool_calls.is_none() {
+            let raw = parse_dsml_calls(&filter.tool_text());
+            if !raw.is_empty() {
+                tool_calls = Some(raw);
+            }
+        }
+
+        if content.is_empty() && tool_calls.is_none() {
+            bail!("The model returned an empty message.");
+        }
+
+        Ok(Completion {
+            message: ChatMessage {
+                role: "assistant".into(),
+                content: if content.is_empty() {
+                    None
+                } else {
+                    Some(content)
+                },
+                reasoning: if reasoning.trim().is_empty() {
+                    None
+                } else {
+                    Some(reasoning)
+                },
+                images: Vec::new(),
+                tool_calls,
+                tool_call_id: None,
+                name: None,
+            },
+            provider: provider.label.clone(),
+            model: provider.model.clone(),
+        })
+    }
+
+    async fn parse_anthropic_complete(
+        &self,
+        response: reqwest::Response,
+        provider: &Provider,
+    ) -> Result<Completion> {
+        let value: Value = response
+            .json()
+            .await
+            .context("The model returned a response that is not valid JSON.")?;
+        if let Some(error) = value.get("error") {
+            bail!("Provider error: {}", error_message(error));
+        }
+        let usage = value
+            .get("usage")
+            .map(|raw| parse_anthropic_usage(raw, 0))
+            .unwrap_or_default();
+        self.record_usage(&usage);
+
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut tool_calls = Vec::new();
+        if let Some(blocks) = value.get("content").and_then(|v| v.as_array()) {
+            for block in blocks {
+                match block.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                    "text" => {
+                        if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                            content.push_str(text);
+                        }
+                    }
+                    "thinking" => {
+                        if let Some(text) = block.get("thinking").and_then(|v| v.as_str()) {
+                            if !reasoning.is_empty() {
+                                reasoning.push('\n');
+                            }
+                            reasoning.push_str(text);
+                        }
+                    }
+                    "tool_use" => {
+                        let name = block
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let id = block
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let arguments = block
+                            .get("input")
+                            .map(|input| input.to_string())
+                            .unwrap_or_else(|| "{}".to_string());
+                        tool_calls.push(ToolCall {
+                            id: if id.is_empty() {
+                                format!("call_{}", tool_calls.len())
+                            } else {
+                                id
+                            },
+                            kind: "function".into(),
+                            function: FunctionCall { name, arguments },
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if content.trim().is_empty() && tool_calls.is_empty() {
+            bail!("The model returned an empty message.");
+        }
+
+        Ok(Completion {
+            message: ChatMessage {
+                role: "assistant".into(),
+                content: if content.trim().is_empty() {
+                    None
+                } else {
+                    Some(content)
+                },
+                reasoning: if reasoning.trim().is_empty() {
+                    None
+                } else {
+                    Some(reasoning)
+                },
+                images: Vec::new(),
+                tool_calls: if tool_calls.is_empty() {
+                    None
+                } else {
+                    Some(tool_calls)
+                },
+                tool_call_id: None,
+                name: None,
+            },
+            provider: provider.label.clone(),
+            model: provider.model.clone(),
+        })
+    }
+
+    /// Send a request with retry on rate limits and server errors, then
+    /// automatic failover to the next provider in the list.
+    async fn send<F>(
+        &self,
+        providers: &[Provider],
+        messages: &[ChatMessage],
+        tools: &[Value],
+        stream: bool,
+        cancel: &AtomicBool,
+        on_switch: &mut F,
+    ) -> Result<(reqwest::Response, Provider)>
+    where
+        F: FnMut(&str, &str, &str) + Send,
+    {
+        if providers.is_empty() {
+            bail!("No provider is ready. Open Settings and add an API key, or use a local model.");
+        }
+
+        // Fail over only to a provider with the same model, so a retry never
+        // quietly changes the model in the middle of a chat.
+        let first_model = providers[0].model.clone();
+        let candidates: Vec<&Provider> = providers
+            .iter()
+            .enumerate()
+            .filter(|(index, provider)| {
+                *index == 0 || same_model(&first_model, &provider.model)
+            })
+            .map(|(_, provider)| provider)
+            .collect();
+
+        let mut last_error = String::from("The model request failed.");
+
+        for (index, provider) in candidates.iter().enumerate() {
+            let mut attempts = 0u32;
+            let mut include_usage = stream;
+            let mut strip_reasoning = false;
+
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    bail!(CANCELLED);
+                }
+                attempts += 1;
+
+                let response = self
+                    .post(
+                        provider,
+                        messages,
+                        tools,
+                        stream,
+                        include_usage,
+                        strip_reasoning,
+                    )
+                    .await;
+
+                match response {
+                    Ok(response) if response.status().is_success() => {
+                        return Ok((response, (*provider).clone()));
+                    }
+                    Ok(response) => {
+                        let status = response.status().as_u16();
+                        let text = response.text().await.unwrap_or_default();
+                        let detail = snippet(&text);
+                        last_error = format!("{} returned HTTP {}: {}", provider.label, status, detail);
+
+                        // Some OpenAI-compatible providers reject
+                        // stream_options. Drop it once, then continue normally.
+                        if status == 400 && include_usage && provider.kind != "anthropic" {
+                            include_usage = false;
+                            continue;
+                        }
+                        // Some providers reject the reasoning fields. Drop
+                        // them once and retry before failing over.
+                        if (status == 400 || status == 422)
+                            && !strip_reasoning
+                            && mentions_reasoning(&text)
+                        {
+                            strip_reasoning = true;
+                            continue;
+                        }
+
+                        let retryable = status == 429 || status >= 500;
+                        if retryable && attempts < 3 {
+                            tokio::time::sleep(Duration::from_millis(900 * attempts as u64)).await;
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        last_error = format!(
+                            "Could not reach {} ({}). {}",
+                            provider.label,
+                            provider.base_url,
+                            friendly_network_error(&error)
+                        );
+                        if attempts < 2 {
+                            tokio::time::sleep(Duration::from_millis(900 * attempts as u64)).await;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if let Some(next) = candidates.get(index + 1) {
+                self.failovers.fetch_add(1, Ordering::SeqCst);
+                on_switch(&provider.label, &next.label, &last_error);
+            }
+        }
+
+        bail!("{}", last_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn post(
+        &self,
+        provider: &Provider,
+        messages: &[ChatMessage],
+        tools: &[Value],
+        stream: bool,
+        include_usage: bool,
+        strip_reasoning: bool,
+    ) -> reqwest::Result<reqwest::Response> {
+        if provider.kind == "anthropic" {
+            let endpoint = format!(
+                "{}/messages",
+                provider.base_url.trim_end_matches('/')
+            );
+            let (system, converted) = anthropic_messages(messages);
+            let mut body = json!({
+                "model": provider.model,
+                "messages": converted,
+                "max_tokens": 8192,
+                "temperature": self.temperature,
+                "stream": stream,
+            });
+            if let Some(system) = system {
+                body["system"] = json!(system);
+            }
+            if !tools.is_empty() {
+                body["tools"] = json!(anthropic_tools(tools));
+            }
+            let request = self
+                .http
+                .post(&endpoint)
+                .header("x-api-key", &provider.api_key)
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .header("Content-Type", "application/json")
+                .header(
+                    "Accept",
+                    if stream {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    },
+                );
+            return request.json(&body).send().await;
+        }
+
+        let endpoint = format!(
+            "{}/chat/completions",
+            provider.base_url.trim_end_matches('/')
+        );
+        let replay = !strip_reasoning && wants_reasoning_replay(provider);
+        let token_field = if uses_max_completion_tokens(&provider.model) {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        let mut body = json!({
+            "model": provider.model,
+            "messages": openai_messages(messages, replay),
+            "stream": stream,
+        });
+        if sends_temperature(&provider.model) {
+            body["temperature"] = json!(self.temperature);
+        }
+        body[token_field] = json!(max_output_tokens(&provider.model));
+        if !tools.is_empty() {
+            body["tools"] = strip_unicode_patterns(Value::Array(tools.to_vec()));
+            body["tool_choice"] = json!("auto");
+        }
+        if include_usage {
+            body["stream_options"] = json!({ "include_usage": true });
+        }
+
+        let mut request = self
+            .http
+            .post(&endpoint)
+            .header("Content-Type", "application/json")
+            .header(
+                "Accept",
+                if stream {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            );
+        if !provider.api_key.is_empty() {
+            request = request.bearer_auth(&provider.api_key);
+        }
+        request.json(&body).send().await
+    }
+}
+
+/// `deepseek/deepseek-v4.1-flash:free` and `deepseek-v4.1-flash` are the same
+/// model behind two providers. Compare the trailing model name only.
+fn same_model(left: &str, right: &str) -> bool {
+    fn family(model: &str) -> String {
+        let tail = model.rsplit('/').next().unwrap_or(model);
+        tail.split(':').next().unwrap_or(tail).trim().to_lowercase()
+    }
+    family(left) == family(right)
+}
+
+/// DeepSeek on its own API (not through OpenRouter) accepts the earlier
+/// `reasoning_content` back. Send it so the model keeps its thinking.
+fn wants_reasoning_replay(provider: &Provider) -> bool {
+    if provider.base_url.contains("openrouter.ai") || provider.base_url.contains("groq.com") {
+        return false;
+    }
+    provider.model.to_lowercase().contains("deepseek")
+        || provider.base_url.starts_with("https://api.deepseek.com")
+}
+
+/// Reasoning-only models do not take `temperature` on every provider.
+fn sends_temperature(model: &str) -> bool {
+    let lower = model.to_lowercase();
+    !(lower.contains("reasoner") || lower.contains("thinking"))
+}
+
+/// The output limit for a model. 8192 is safe on every provider; models
+/// that clearly take more get more.
+fn max_output_tokens(model: &str) -> u64 {
+    let lower = model.to_lowercase();
+    if lower.contains("claude") {
+        16384
+    } else if lower.contains("gemini") {
+        16384
+    } else if lower.contains("gpt-4.1") || lower.contains("gpt-5") || lower.contains("gpt-6") {
+        16384
+    } else {
+        8192
+    }
+}
+
+/// OpenAI reasoning models take `max_completion_tokens` instead of `max_tokens`.
+fn uses_max_completion_tokens(model: &str) -> bool {
+    let name = model.to_lowercase();
+    let tail = name.rsplit('/').next().unwrap_or(&name);
+    let tail = tail.split(':').next().unwrap_or(tail);
+    let mut chars = tail.chars();
+    match (chars.next(), chars.next()) {
+        (Some('o'), Some(digit)) if digit.is_ascii_digit() => true,
+        (Some('g'), Some('p')) => {
+            let rest = &tail[2..];
+            let version = rest.strip_prefix('t').unwrap_or(rest);
+            let version = version.strip_prefix('-').unwrap_or(version);
+            version
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .map(|number| number.parse::<u32>().map(|v| v >= 5).unwrap_or(false))
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// An error body that complains about the reasoning fields.
+fn mentions_reasoning(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("reasoning")
+        || lower.contains("thinking")
+        || lower.contains("effort")
+}
+
+/// Some providers reject JSON-schema `pattern` values with `\p{…}` unicode
+/// property escapes. Drop those patterns so the tool schema is accepted.
+fn strip_unicode_patterns(value: Value) -> Value {
+    match value {
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(strip_unicode_patterns).collect())
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, item) in map {
+                if key == "pattern" {
+                    if let Some(text) = item.as_str() {
+                        if text.contains("\\p{") || text.contains("\\P{") {
+                            continue;
+                        }
+                    }
+                }
+                out.insert(key, strip_unicode_patterns(item));
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
+/// Keeps reasoning tags (`<think>…</think>`) and raw DeepSeek DSML tool-call
+/// markup out of the visible answer, and keeps the thinking text so the model
+/// can get it back on the next step. A partial tag at the end of a delta is
+/// held back, so a tag split across two chunks is still handled.
+#[derive(PartialEq)]
+enum FilterMode {
+    Normal,
+    Think,
+    Dsml,
+}
+
+struct ContentFilter {
+    pending: String,
+    mode: FilterMode,
+    thinking: String,
+    calls_text: String,
+    close: String,
+}
+
+impl Default for ContentFilter {
+    fn default() -> Self {
+        Self {
+            pending: String::new(),
+            mode: FilterMode::Normal,
+            thinking: String::new(),
+            calls_text: String::new(),
+            close: String::new(),
+        }
+    }
+}
+
+const THINK_OPEN: &str = "<think>";
+const THINK_CLOSE: &str = "</think>";
+/// DeepSeek writes a full-width bar (｜, U+FF5C) inside its DSML tags.
+const DSML_OPEN: [&str; 2] = ["<\u{ff5c}\u{ff5c}DSML\u{ff5c}", "<\u{ff5c}DSML\u{ff5c}"];
+
+fn partial_suffix(text: &str, tags: &[&str]) -> usize {
+    let mut keep = 0usize;
+    for tag in tags {
+        let max = tag.len().min(text.len());
+        for len in (1..=max).rev() {
+            if len <= keep {
+                break;
+            }
+            if text.as_bytes()[text.len() - len..] == tag.as_bytes()[..len] {
+                keep = len;
+                break;
+            }
+        }
+    }
+    keep
+}
+
+impl ContentFilter {
+    fn push(&mut self, delta: &str) -> String {
+        self.pending.push_str(delta);
+        self.drain(false)
+    }
+
+    fn finish(&mut self) -> String {
+        self.drain(true)
+    }
+
+    /// The text the tool-call parse looks at: DSML markup outside a think
+    /// block, plus any DSML the model wrote inside its thinking.
+    fn tool_text(&self) -> String {
+        if self.calls_text.is_empty() {
+            self.thinking.clone()
+        } else if self.thinking.is_empty() {
+            self.calls_text.clone()
+        } else {
+            format!("{}\n{}", self.thinking, self.calls_text)
+        }
+    }
+
+    fn drain(&mut self, last: bool) -> String {
+        let mut out = String::new();
+        loop {
+            match self.mode {
+                FilterMode::Normal => {
+                    let mut open: Option<(usize, bool)> =
+                        self.pending.find(THINK_OPEN).map(|index| (index, true));
+                    for tag in DSML_OPEN {
+                        if let Some(index) = self.pending.find(tag) {
+                            if open.map(|(at, _)| index < at).unwrap_or(true) {
+                                open = Some((index, false));
+                            }
+                        }
+                    }
+                    if let Some((index, think)) = open {
+                        out.push_str(&self.pending[..index]);
+                        let tag_len = if think {
+                            THINK_OPEN.len()
+                        } else {
+                            DSML_OPEN
+                                .iter()
+                                .find(|tag| self.pending[index..].starts_with(*tag))
+                                .map(|tag| tag.len())
+                                .unwrap_or(0)
+                        };
+                        self.pending.drain(..index + tag_len);
+                        self.mode = if think {
+                            FilterMode::Think
+                        } else {
+                            FilterMode::Dsml
+                        };
+                        continue;
+                    }
+                    if last {
+                        out.push_str(&self.pending);
+                        self.pending.clear();
+                    } else {
+                        let tags: Vec<&str> = std::iter::once(THINK_OPEN)
+                            .chain(DSML_OPEN.iter().copied())
+                            .collect();
+                        let keep = partial_suffix(&self.pending, &tags);
+                        let cut = self.pending.len() - keep;
+                        out.push_str(&self.pending[..cut]);
+                        self.pending.drain(..cut);
+                    }
+                    break;
+                }
+                FilterMode::Think => {
+                    if let Some(index) = self.pending.find(THINK_CLOSE) {
+                        self.thinking.push_str(&self.pending[..index]);
+                        self.pending.drain(..index + THINK_CLOSE.len());
+                        self.mode = FilterMode::Normal;
+                        continue;
+                    }
+                    if last {
+                        self.thinking.push_str(&self.pending);
+                        self.pending.clear();
+                    } else {
+                        let keep = partial_suffix(&self.pending, &[THINK_CLOSE]);
+                        let cut = self.pending.len() - keep;
+                        self.thinking.push_str(&self.pending[..cut]);
+                        self.pending.drain(..cut);
+                    }
+                    break;
+                }
+                FilterMode::Dsml => {
+                    if self.close.is_empty() {
+                        if let Some(index) = self.pending.find("name=\"") {
+                            let rest = &self.pending[index + 6..];
+                            if let Some(end) = rest.find('"') {
+                                let name = rest[..end].to_string();
+                                if !name.is_empty() && !name.contains('<') && !name.contains('>') {
+                                    self.close = format!("</{name}>");
+                                }
+                            }
+                        }
+                        if self.close.is_empty() {
+                            if last {
+                                self.calls_text.push_str(&self.pending);
+                                self.pending.clear();
+                            }
+                            break;
+                        }
+                    }
+                    if let Some(index) = self.pending.find(&self.close) {
+                        self.calls_text
+                            .push_str(&self.pending[..index + self.close.len()]);
+                        self.pending.drain(..index + self.close.len());
+                        self.mode = FilterMode::Normal;
+                        self.close.clear();
+                        continue;
+                    }
+                    if last {
+                        self.calls_text.push_str(&self.pending);
+                        self.pending.clear();
+                    } else {
+                        let keep = partial_suffix(&self.pending, &[self.close.as_str()]);
+                        let cut = self.pending.len() - keep;
+                        self.calls_text.push_str(&self.pending[..cut]);
+                        self.pending.drain(..cut);
+                    }
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Drop raw DSML tool-call markup from text that is replayed as reasoning.
+fn without_dsml(text: &str) -> String {
+    let trimmed = text.trim();
+    if !trimmed.contains("DSML") {
+        return trimmed.to_string();
+    }
+    match regex::Regex::new(r#"(?s)<[^<>]*DSML[^<>]*>.*?</[^<>]+>"#) {
+        Ok(regex) => regex.replace_all(trimmed, "").trim().to_string(),
+        Err(_) => trimmed.to_string(),
+    }
+}
+
+/// Turn raw DeepSeek DSML tool-call markup in the text into real tool calls:
+/// `<｜｜DSML｜ invoke name="tools">text</tools>`.
+fn parse_dsml_calls(text: &str) -> Vec<ToolCall> {
+    let mut out = Vec::new();
+    let Ok(regex) = regex::Regex::new(r#"invoke\s+name\s*=\s*"([^"]+)"[^<>]*>"#) else {
+        return out;
+    };
+    let mut rest = text;
+    while let Some(found) = regex.find(rest) {
+        let after = &rest[found.end()..];
+        let name = regex
+            .captures(found.as_str())
+            .and_then(|capture| capture.get(1))
+            .map(|item| item.as_str().trim().to_string())
+            .unwrap_or_default();
+        rest = after;
+        if name.is_empty() {
+            continue;
+        }
+        let close = format!("</{name}>");
+        let Some(end) = after.find(&close) else {
+            break;
+        };
+        let arguments = after[..end].trim().to_string();
+        out.push(ToolCall {
+            id: format!(
+                "dsml_{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ),
+            kind: "function".into(),
+            function: FunctionCall { name, arguments },
+        });
+        rest = &after[end + close.len()..];
+    }
+    out
+}
+
+fn read_content(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(text)) => {
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text.clone())
+            }
+        }
+        Some(Value::Array(parts)) => {
+            let joined: String = parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(|v| v.as_str()))
+                .collect::<Vec<_>>()
+                .join("");
+            if joined.trim().is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn anthropic_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<Value>) {
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
+
+    for message in messages {
+        match message.role.as_str() {
+            "system" => {
+                if let Some(text) = &message.content {
+                    if !text.trim().is_empty() {
+                        system_parts.push(text.clone());
+                    }
+                }
+            }
+            "tool" => {
+                let id = message.tool_call_id.clone().unwrap_or_default();
+                let text = message.content.clone().unwrap_or_default();
+                append_anthropic(
+                    &mut out,
+                    "user",
+                    vec![json!({
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": text,
+                    })],
+                );
+            }
+            "assistant" => {
+                let mut blocks = Vec::new();
+                if let Some(text) = &message.content {
+                    if !text.trim().is_empty() {
+                        blocks.push(json!({ "type": "text", "text": text }));
+                    }
+                }
+                if let Some(calls) = &message.tool_calls {
+                    for call in calls {
+                        let input: Value = serde_json::from_str(&call.function.arguments)
+                            .unwrap_or_else(|_| {
+                                json!({ "__raw": call.function.arguments })
+                            });
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": call.id,
+                            "name": call.function.name,
+                            "input": input,
+                        }));
+                    }
+                }
+                append_anthropic(&mut out, "assistant", blocks);
+            }
+            _ => {
+                let mut blocks: Vec<Value> = Vec::new();
+                if let Some(text) = &message.content {
+                    if !text.trim().is_empty() {
+                        blocks.push(json!({ "type": "text", "text": text }));
+                    }
+                }
+                for image in &message.images {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.media_type,
+                            "data": image.data,
+                        }
+                    }));
+                }
+                append_anthropic(&mut out, "user", blocks);
+            }
+        }
+    }
+
+    let system = if system_parts.is_empty() {
+        None
+    } else {
+        Some(system_parts.join("\n\n"))
+    };
+    (system, out)
+}
+
+fn append_anthropic(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
+    if blocks.is_empty() {
+        return;
+    }
+    if let Some(last) = out.last_mut() {
+        if last.get("role").and_then(Value::as_str) == Some(role) {
+            if let Some(array) = last.get_mut("content").and_then(Value::as_array_mut) {
+                array.extend(blocks);
+                return;
+            }
+        }
+    }
+    out.push(json!({ "role": role, "content": blocks }));
+}
+
+fn anthropic_tools(tools: &[Value]) -> Vec<Value> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function")?;
+            let name = function.get("name")?.as_str()?;
+            Some(json!({
+                "name": name,
+                "description": function.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                "input_schema": function.get("parameters").cloned().unwrap_or_else(|| json!({
+                    "type": "object",
+                    "properties": {}
+                })),
+            }))
+        })
+        .collect()
+}
+
+fn parse_usage(value: &Value) -> Usage {
+    let read = |key: &str| value.get(key).and_then(|item| item.as_u64()).unwrap_or(0);
+    Usage {
+        prompt_tokens: read("prompt_tokens"),
+        completion_tokens: read("completion_tokens"),
+        total_tokens: read("total_tokens"),
+    }
+}
+
+fn parse_anthropic_usage(value: &Value, fallback_completion: u64) -> Usage {
+    let prompt_tokens = value
+        .get("input_tokens")
+        .and_then(|item| item.as_u64())
+        .unwrap_or(0);
+    let completion_tokens = value
+        .get("output_tokens")
+        .and_then(|item| item.as_u64())
+        .unwrap_or(fallback_completion);
+    let total_tokens = value
+        .get("total_tokens")
+        .and_then(|item| item.as_u64())
+        .unwrap_or(prompt_tokens + completion_tokens);
+    Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+    }
+}
+
+fn friendly_network_error(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        "The request timed out.".to_string()
+    } else if error.is_connect() {
+        "The connection failed. Check your network.".to_string()
+    } else {
+        error.to_string()
+    }
+}
+
+fn error_message(value: &Value) -> String {
+    if let Some(message) = value.get("message").and_then(|v| v.as_str()) {
+        return snippet(message);
+    }
+    snippet(&value.to_string())
+}
+
+fn snippet(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > 400 {
+        let mut out: String = flat.chars().take(400).collect();
+        out.push('…');
+        out
+    } else if flat.is_empty() {
+        "no detail".to_string()
+    } else {
+        flat
+    }
+}
+
+fn parse_tool_calls(value: &Value) -> Option<Vec<ToolCall>> {
+    let array = value.as_array()?;
+    let mut out = Vec::new();
+    for (index, call) in array.iter().enumerate() {
+        let name = call
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let arguments = match call.get("function").and_then(|f| f.get("arguments")) {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Null) | None => "{}".to_string(),
+            Some(other) => other.to_string(),
+        };
+        let id = call
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("call_{}", index));
+        out.push(ToolCall {
+            id,
+            kind: "function".into(),
+            function: FunctionCall { name, arguments },
+        });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn finish_tool_calls(calls: BTreeMap<usize, ToolCallAccumulator>) -> Option<Vec<ToolCall>> {
+    let mut out = Vec::new();
+    for (index, acc) in calls {
+        if acc.name.is_empty() {
+            continue;
+        }
+        let id = if acc.id.is_empty() {
+            format!("call_{}_{}", index, &uuid::Uuid::new_v4().simple().to_string()[..8])
+        } else {
+            acc.id
+        };
+        out.push(ToolCall {
+            id,
+            kind: "function".into(),
+            function: FunctionCall {
+                name: acc.name,
+                arguments: if acc.arguments.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    acc.arguments
+                },
+            },
+        });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// The active provider goes first. Every other ready provider follows, so a
+/// failed request can fall back without another settings change.
+pub fn providers(settings: &Settings) -> Vec<Provider> {
+    let mut out: Vec<Provider> = Vec::new();
+    for provider in &settings.providers {
+        if provider.base_url.trim().is_empty() || provider.model.trim().is_empty() {
+            continue;
+        }
+        let local = provider.base_url.contains("localhost")
+            || provider.base_url.contains("127.0.0.1")
+            || provider.base_url.contains("0.0.0.0");
+        if provider.api_key.trim().is_empty() && !local {
+            continue;
+        }
+        out.push(Provider {
+            id: provider.id.clone(),
+            label: provider.name.clone(),
+            kind: if provider.kind == "anthropic" {
+                "anthropic".to_string()
+            } else {
+                "openai".to_string()
+            },
+            base_url: provider.base_url.trim_end_matches('/').to_string(),
+            model: provider.model.clone(),
+            api_key: provider.api_key.trim().to_string(),
+        });
+    }
+
+    if out.is_empty() {
+        let mut legacy = Vec::new();
+        if !settings.primary_api_key.trim().is_empty() {
+            legacy.push(Provider {
+                id: "sandbase".to_string(),
+                label: "SandBase AI".to_string(),
+                kind: "openai".to_string(),
+                base_url: settings.primary_base_url.trim_end_matches('/').to_string(),
+                model: settings.primary_model.clone(),
+                api_key: settings.primary_api_key.trim().to_string(),
+            });
+        }
+        if !settings.fallback_api_key.trim().is_empty() {
+            legacy.push(Provider {
+                id: "apinex".to_string(),
+                label: "APInex".to_string(),
+                kind: "openai".to_string(),
+                base_url: settings.fallback_base_url.trim_end_matches('/').to_string(),
+                model: settings.fallback_model.clone(),
+                api_key: settings.fallback_api_key.trim().to_string(),
+            });
+        }
+        if settings.preferred_provider == "fallback" {
+            legacy.reverse();
+        }
+        out = legacy;
+    }
+
+    if let Some(index) = out.iter().position(|provider| provider.id == settings.active_provider)
+    {
+        let active = out.remove(index);
+        out.insert(0, active);
+    }
+    out
+}
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_think_and_keeps_it_as_reasoning() {
+        let mut filter = ContentFilter::default();
+        let mut visible = filter.push("<thi");
+        visible.push_str(&filter.push("nk>secret plan</think>Hello "));
+        visible.push_str(&filter.push("world"));
+        visible.push_str(&filter.finish());
+        assert_eq!(visible, "Hello world");
+        assert_eq!(filter.thinking, "secret plan");
+    }
+
+    #[test]
+    fn parses_a_dsml_tool_call_from_think_text() {
+        let mut filter = ContentFilter::default();
+        let mut visible = filter.push(
+            "<think>\n<\u{ff5c}\u{ff5c}DSML\u{ff5c} calls>\n<\u{ff5c}\u{ff5c}DSML\u{ff5c} invoke name=\"freepi_plan\">Do the work</freepi_plan>\n</think>Done.",
+        );
+        visible.push_str(&filter.finish());
+        assert_eq!(visible.trim(), "Done.");
+        let calls = parse_dsml_calls(&filter.tool_text());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "freepi_plan");
+        assert_eq!(calls[0].function.arguments, "Do the work");
+    }
+
+    #[test]
+    fn replays_deepseek_reasoning_on_tool_messages() {
+        let mut assistant = ChatMessage::user("x");
+        assistant.role = "assistant".into();
+        assistant.tool_calls = Some(vec![ToolCall {
+            id: "call_1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "list_files".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        let messages = vec![ChatMessage::user("do it"), assistant];
+        let replay = openai_messages(&messages, true);
+        assert_eq!(replay[1]["reasoning_content"], json!(""));
+        let plain = openai_messages(&messages, false);
+        assert!(plain[1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn compares_model_names_behind_different_providers() {
+        assert!(same_model(
+            "deepseek/deepseek-v4.1-flash:free",
+            "deepseek-v4.1-flash"
+        ));
+        assert!(!same_model("openai/gpt-4.1-mini", "deepseek-v4.1-flash"));
+    }
+
+    #[test]
+    fn strips_unicode_property_patterns_from_tools() {
+        let tools = json!([{
+            "type": "object",
+            "properties": { "name": { "type": "string", "pattern": "^\\p{L}+$" } }
+        }]);
+        let clean = strip_unicode_patterns(tools);
+        assert!(clean[0]["properties"]["name"].get("pattern").is_none());
+    }
+}

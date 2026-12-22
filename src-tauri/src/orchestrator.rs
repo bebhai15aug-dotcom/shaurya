@@ -1,0 +1,1773 @@
+use anyhow::{bail, Result};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tauri::{AppHandle, Emitter};
+
+use crate::git;
+use crate::llm_client::{self, ChatMessage, ImagePart, LlmClient, Provider, StreamSignal, ToolCall};
+use crate::tools::{self, DiffInfo};
+use crate::{artifacts, hooks, mcp};
+use crate::AppState;
+
+const MAX_EDITOR_STEPS: usize = 160;
+const MAX_OUTPUT_IN_MESSAGE: usize = 48_000;
+/// A subagent reads and reports; it never edits, so one level is enough.
+const MAX_SUBAGENT_STEPS: usize = 30;
+const MAX_CONTEXT_FINDER_ROUNDS: usize = 8;
+/// A project with this many files or fewer needs no Context Finder step: the
+/// Editor gets the whole file list in its prompt.
+const SMALL_PROJECT_FILES: usize = 40;
+/// The share of the model's context window (in percent) that the Editor
+/// conversation may use before older steps are compacted into notes. One
+/// token is about three characters.
+const COMPACT_SHARE: usize = 60;
+/// Char budgets for chat memory. One token is about four characters.
+const MAX_HISTORY_CHARS: usize = 48_000;
+const RECENT_HISTORY_CHARS: usize = 16_000;
+const SUMMARY_CHUNK_CHARS: usize = 40_000;
+const MAX_SUMMARY_CALLS: usize = 5;
+
+/// One earlier turn of this chat: what the user asked and the final answer.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct HistoryTurn {
+    pub prompt: String,
+    #[serde(default)]
+    pub reply: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    RunStarted {
+        run_id: String,
+        prompt: String,
+        mode: String,
+    },
+    Step {
+        run_id: String,
+        specialist: String,
+        status: String,
+        detail: Option<String>,
+    },
+    TextDelta {
+        run_id: String,
+        delta: String,
+    },
+    TextReset {
+        run_id: String,
+    },
+    Plan {
+        run_id: String,
+        plan: String,
+    },
+    ToolCall {
+        run_id: String,
+        id: String,
+        name: String,
+        args: Value,
+    },
+    ToolResult {
+        run_id: String,
+        id: String,
+        name: String,
+        ok: bool,
+        output: String,
+    },
+    Diff {
+        run_id: String,
+        turn_id: String,
+        path: String,
+        diff: String,
+        added: usize,
+        removed: usize,
+        before: String,
+        after: String,
+    },
+    Review {
+        run_id: String,
+        verdict: String,
+    },
+    Artifact {
+        run_id: String,
+        name: String,
+        path: String,
+        kind: String,
+        preview: String,
+    },
+    Hook {
+        run_id: String,
+        event: String,
+        output: String,
+        blocked: bool,
+    },
+    ProviderNotice {
+        run_id: String,
+        from: String,
+        to: String,
+        reason: String,
+    },
+    RunFinished {
+        run_id: String,
+        turn_id: String,
+        provider: String,
+        model: String,
+        summary: String,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+        failovers: u64,
+    },
+    Error {
+        run_id: String,
+        message: String,
+    },
+    Cancelled {
+        run_id: String,
+    },
+}
+
+/// Every agent event carries the chat tab it belongs to, so parallel tabs can
+/// stream at the same time without mixing their state.
+#[derive(Clone, Serialize)]
+struct ThreadEvent {
+    thread_id: String,
+    #[serde(flatten)]
+    event: AgentEvent,
+}
+
+fn emit(app: &AppHandle, thread_id: &str, event: AgentEvent) {
+    let _ = app.emit(
+        "agent:event",
+        ThreadEvent {
+            thread_id: thread_id.to_string(),
+            event,
+        },
+    );
+}
+
+fn emit_step(
+    app: &AppHandle,
+    thread_id: &str,
+    run_id: &str,
+    specialist: &str,
+    status: &str,
+    detail: Option<String>,
+) {
+    emit(
+        app,
+        thread_id,
+        AgentEvent::Step {
+            run_id: run_id.to_string(),
+            specialist: specialist.to_string(),
+            status: status.to_string(),
+            detail,
+        },
+    );
+}
+
+pub async fn run(
+    app: AppHandle,
+    state: Arc<AppState>,
+    run_id: String,
+    thread_id: String,
+    root: PathBuf,
+    prompt: String,
+    label: String,
+    mode: String,
+    images: Vec<ImagePart>,
+    history: Vec<HistoryTurn>,
+) {
+    emit(
+        &app,
+        &thread_id,
+        AgentEvent::RunStarted {
+            run_id: run_id.clone(),
+            prompt: label,
+            mode: mode.clone(),
+        },
+    );
+
+    let result = if mode == "review" {
+        run_review(
+            &app, &state, &run_id, &thread_id, &root, &prompt, &mode, &history,
+        )
+        .await
+    } else {
+        run_pipeline(
+            &app, &state, &run_id, &thread_id, &root, &prompt, &mode, &images, &history,
+        )
+        .await
+    };
+    state.runs.lock().await.remove(&run_id);
+
+    if let Err(error) = result {
+        if error.to_string() == llm_client::CANCELLED {
+            emit(
+                &app,
+                &thread_id,
+                AgentEvent::Cancelled {
+                    run_id: run_id.clone(),
+                },
+            );
+        } else {
+            emit(
+                &app,
+                &thread_id,
+                AgentEvent::Error {
+                    run_id: run_id.clone(),
+                    message: format!("{error:#}"),
+                },
+            );
+        }
+    }
+}
+
+async fn get_cancel(state: &Arc<AppState>, run_id: &str) -> Result<Arc<AtomicBool>> {
+    state
+        .runs
+        .lock()
+        .await
+        .get(run_id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("This run is no longer active."))
+}
+
+async fn run_pipeline(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    run_id: &str,
+    thread_id: &str,
+    root: &Path,
+    prompt: &str,
+    mode: &str,
+    images: &[ImagePart],
+    history: &[HistoryTurn],
+) -> Result<()> {
+    let settings = state.settings.lock().await.clone();
+    let providers = llm_client::providers(&settings);
+    if providers.is_empty() {
+        bail!("No provider is ready. Open Settings and add a key, or use a local model.");
+    }
+    let cancel = get_cancel(state, run_id).await?;
+    let client = LlmClient::new(settings.temperature);
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let history = prepare_history(&client, &providers, history, &cancel).await;
+    // A greeting or a general question needs no file survey. Route the message
+    // first, so a simple "hi" gets a simple answer and no tool calls.
+    if mode.is_empty()
+        && images.is_empty()
+        && !needs_project_work(&client, &providers, prompt, &history, &cancel).await
+    {
+        return run_chat(
+            app, thread_id, run_id, &turn_id, &client, &providers, prompt, &history, &cancel,
+        )
+        .await;
+    }
+
+    let rules = project_rules(root, state).await;
+    let directive = mode_directive(mode);
+    let hook_view = hooks::load(root);
+    let mcp_tools = mcp::catalog(root).await;
+
+    // 1. Context Finder. A small project has its whole file list in the
+    // Editor prompt, so the extra step is skipped there.
+    let small = tools::count_files(root, SMALL_PROJECT_FILES + 1) <= SMALL_PROJECT_FILES;
+    let context = if small {
+        String::from("The project is small: the Editor gets the full file list in its prompt.")
+    } else {
+        emit_step(app, thread_id, run_id, "context", "started", None);
+        let context = run_context_finder(
+            app, state, &client, &providers, root, run_id, thread_id, &turn_id, prompt, &history,
+            &hook_view, &cancel,
+        )
+        .await?;
+        emit_step(
+            app,
+            thread_id,
+            run_id,
+            "context",
+            "finished",
+            Some(format!("{} characters of context", context.chars().count())),
+        );
+        context
+    };
+
+    // 2. Planner
+    emit_step(app, thread_id, run_id, "planner", "started", None);
+    let plan = run_planner(
+        &client, &providers, root, prompt, &history, &context, &rules, &cancel,
+    )
+    .await?;
+    emit_step(
+        app,
+        thread_id,
+        run_id,
+        "planner",
+        "finished",
+        Some(format!(
+            "{} steps",
+            plan.lines().filter(|line| !line.trim().is_empty()).count()
+        )),
+    );
+    emit(
+        app,
+        thread_id,
+        AgentEvent::Plan {
+            run_id: run_id.to_string(),
+            plan: plan.clone(),
+        },
+    );
+
+    // 3. Code Editor
+    emit_step(app, thread_id, run_id, "editor", "started", None);
+    let editor = run_editor(
+        app, state, &client, &providers, root, run_id, thread_id, &turn_id, prompt, &history,
+        &context, &plan, &rules, directive, mode == "plan", images, &hook_view, &mcp_tools, &cancel,
+    )
+    .await?;
+    emit_step(
+        app,
+        thread_id,
+        run_id,
+        "editor",
+        "finished",
+        Some(format!(
+            "{} file{} changed",
+            editor.diffs.len(),
+            if editor.diffs.len() == 1 { "" } else { "s" }
+        )),
+    );
+
+    // 4. Diff Reviewer. A plan run changes nothing, and a turn with no diff
+    // has nothing to review.
+    if mode != "plan" && !editor.diffs.is_empty() {
+        emit_step(app, thread_id, run_id, "reviewer", "started", None);
+        let verdict = run_reviewer(
+            &client,
+            &providers,
+            prompt,
+            &history,
+            &plan,
+            &editor.summary,
+            &editor.diffs,
+            &rules,
+            &cancel,
+        )
+        .await?;
+        emit_step(app, thread_id, run_id, "reviewer", "finished", None);
+        if !verdict.trim().is_empty() {
+            emit(
+                app,
+                thread_id,
+                AgentEvent::Review {
+                    run_id: run_id.to_string(),
+                    verdict,
+                },
+            );
+        }
+    }
+
+    if !hook_view.turn_end.is_empty() {
+        let end = hooks::run(root, "turn_end", &hook_view.turn_end, "", &json!({})).await;
+        if !end.output.is_empty() {
+            emit(
+                app,
+                thread_id,
+                AgentEvent::Hook {
+                    run_id: run_id.to_string(),
+                    event: "turn_end".to_string(),
+                    output: end.output,
+                    blocked: end.blocked,
+                },
+            );
+        }
+    }
+
+    finish(
+        app,
+        thread_id,
+        run_id,
+        turn_id,
+        &editor.provider,
+        &editor.model,
+        &editor.summary,
+        &client,
+        prompt,
+    );
+    Ok(())
+}
+
+async fn run_review(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    run_id: &str,
+    thread_id: &str,
+    root: &Path,
+    prompt: &str,
+    _mode: &str,
+    history: &[HistoryTurn],
+) -> Result<()> {
+    let settings = state.settings.lock().await.clone();
+    let providers = llm_client::providers(&settings);
+    if providers.is_empty() {
+        bail!("No provider is ready. Open Settings and add a key, or use a local model.");
+    }
+    let cancel = get_cancel(state, run_id).await?;
+    let client = LlmClient::new(settings.temperature);
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let rules = project_rules(root, state).await;
+    let history = prepare_history(&client, &providers, history, &cancel).await;
+
+    emit_step(
+        app,
+        thread_id,
+        run_id,
+        "reviewer",
+        "started",
+        Some("Reading the working tree".to_string()),
+    );
+    let diff = git::diff_for_review(root)?;
+    let messages = vec![
+        ChatMessage::system(reviewer_system(rules.as_ref())),
+        ChatMessage::user(format!(
+            "{}\n\n# Working tree changes\n{}",
+            history_with_request(
+                &history,
+                if prompt.trim().is_empty() {
+                    "Review the current working tree changes."
+                } else {
+                    prompt
+                }
+            ),
+            diff
+        )),
+    ];
+    let completion = client.complete(&providers, &messages, &[], &cancel).await?;
+    let verdict = completion.message.content.unwrap_or_default();
+    emit_step(app, thread_id, run_id, "reviewer", "finished", None);
+    if !verdict.trim().is_empty() {
+        emit(
+            app,
+            thread_id,
+            AgentEvent::Review {
+                run_id: run_id.to_string(),
+                verdict: verdict.clone(),
+            },
+        );
+    }
+
+    finish(
+        app,
+        thread_id,
+        run_id,
+        turn_id,
+        &completion.provider,
+        &completion.model,
+        &verdict,
+        &client,
+        prompt,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    app: &AppHandle,
+    thread_id: &str,
+    run_id: &str,
+    turn_id: String,
+    provider: &str,
+    model: &str,
+    summary: &str,
+    client: &LlmClient,
+    prompt: &str,
+) {
+    let mut usage = client.total_usage();
+    if usage.total_tokens == 0 {
+        let prompt_tokens = (prompt.chars().count() / 4) as u64;
+        let completion_tokens = (summary.chars().count() / 4) as u64;
+        usage = llm_client::Usage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+        };
+    }
+    emit(
+        app,
+        thread_id,
+        AgentEvent::RunFinished {
+            run_id: run_id.to_string(),
+            turn_id,
+            provider: provider.to_string(),
+            model: model.to_string(),
+            summary: summary.to_string(),
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            total_tokens: usage.total_tokens,
+            failovers: client.failovers(),
+        },
+    );
+}
+
+/// Ask the model to route the message. Any failure counts as work, so a broken
+/// router never blocks a real task.
+async fn needs_project_work(
+    client: &LlmClient,
+    providers: &[Provider],
+    prompt: &str,
+    history: &str,
+    cancel: &Arc<AtomicBool>,
+) -> bool {
+    let current = if history.is_empty() {
+        clip(prompt, 4_000)
+    } else {
+        format!(
+            "{}\n\n# Current message\n{}",
+            tail_clip(history, 16_000),
+            clip(prompt, 4_000)
+        )
+    };
+    let messages = vec![
+        ChatMessage::system(TRIAGE_PROMPT),
+        ChatMessage::user(current),
+    ];
+    match client.complete(providers, &messages, &[], cancel).await {
+        Ok(completion) => {
+            let answer = completion.message.content.unwrap_or_default();
+            !answer.trim_start().to_uppercase().starts_with("CHAT")
+        }
+        Err(_) => true,
+    }
+}
+
+/// A chat-only turn: one streamed answer, no tools, no plan, no review.
+async fn run_chat(
+    app: &AppHandle,
+    thread_id: &str,
+    run_id: &str,
+    turn_id: &str,
+    client: &LlmClient,
+    providers: &[Provider],
+    prompt: &str,
+    history: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<()> {
+    emit_step(app, thread_id, run_id, "chat", "started", None);
+    let messages = vec![
+        ChatMessage::system(CHAT_PROMPT),
+        ChatMessage::user(history_with_request(history, prompt)),
+    ];
+    let completion = client
+        .stream_chat(providers, &messages, &[], cancel, |signal| match signal {
+            StreamSignal::Delta(delta) => emit(
+                app,
+                thread_id,
+                AgentEvent::TextDelta {
+                    run_id: run_id.to_string(),
+                    delta,
+                },
+            ),
+            StreamSignal::ProviderSwitch { from, to, reason } => {
+                emit(
+                    app,
+                    thread_id,
+                    AgentEvent::TextReset {
+                        run_id: run_id.to_string(),
+                    },
+                );
+                emit(
+                    app,
+                    thread_id,
+                    AgentEvent::ProviderNotice {
+                        run_id: run_id.to_string(),
+                        from,
+                        to,
+                        reason,
+                    },
+                );
+            }
+        })
+        .await?;
+    let summary = completion.message.content.unwrap_or_default();
+    emit_step(app, thread_id, run_id, "chat", "finished", None);
+    finish(
+        app,
+        thread_id,
+        run_id,
+        turn_id.to_string(),
+        &completion.provider,
+        &completion.model,
+        &summary,
+        client,
+        prompt,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_context_finder(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    client: &LlmClient,
+    providers: &[Provider],
+    root: &Path,
+    run_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    prompt: &str,
+    history: &str,
+    hook_view: &hooks::HookView,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String> {
+    let tools = tools::read_only_definitions();
+    let mut messages = vec![
+        ChatMessage::system(CONTEXT_FINDER_PROMPT),
+        ChatMessage::user(format!(
+            "Project folder: {}\n\n{}\n\nFind the context the Code Editor needs.",
+            root.display(),
+            history_with_request(history, prompt)
+        )),
+    ];
+
+    let mut last_text = String::new();
+    for _ in 0..MAX_CONTEXT_FINDER_ROUNDS {
+        if cancel.load(Ordering::SeqCst) {
+            bail!(llm_client::CANCELLED);
+        }
+        let completion = client.complete(providers, &messages, &tools, cancel).await?;
+        if let Some(text) = &completion.message.content {
+            if !text.trim().is_empty() {
+                last_text = text.clone();
+            }
+        }
+        messages.push(completion.message.clone());
+        let calls = completion.message.tool_calls.clone().unwrap_or_default();
+        if calls.is_empty() {
+            break;
+        }
+        for call in calls {
+            let (output, _) = execute_tool(
+                app,
+                state,
+                root,
+                run_id,
+                thread_id,
+                turn_id,
+                false,
+                hook_view,
+                &[],
+                client,
+                providers,
+                &call,
+                cancel,
+            )
+            .await;
+            messages.push(ChatMessage::tool_result(
+                &call.id,
+                &call.function.name,
+                output,
+            ));
+        }
+    }
+
+    if last_text.trim().is_empty() {
+        return Ok("No extra context was found. Work from the request and read files as needed."
+            .to_string());
+    }
+    Ok(clip(&last_text, 12_000))
+}
+
+async fn run_planner(
+    client: &LlmClient,
+    providers: &[Provider],
+    root: &Path,
+    prompt: &str,
+    history: &str,
+    context: &str,
+    rules: &Option<ProjectRules>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String> {
+    let mut system = PLANNER_PROMPT.to_string();
+    if let Some(rules) = rules {
+        system.push_str(&format!(
+            "\n\n# Project rules (from {})\nFollow these rules in the plan.\n{}",
+            rules.name,
+            clip(&rules.content, 8_000)
+        ));
+    }
+    let (files, total) = tools::tree_text(root, 8_000, 300);
+    let messages = vec![
+        ChatMessage::system(system),
+        ChatMessage::user(format!(
+            "Project folder: {}\n\n{}\n\n# Project files ({total} files)\n{files}\n\nContext pack:\n{}",
+            root.display(),
+            history_with_request(history, prompt),
+            context
+        )),
+    ];
+    let completion = client.complete(providers, &messages, &[], cancel).await?;
+    let plan = completion.message.content.unwrap_or_default();
+    if plan.trim().is_empty() {
+        return Ok("1. Read the request and make the smallest correct change.".to_string());
+    }
+    Ok(clip(&plan, 8_000))
+}
+
+struct EditorResult {
+    summary: String,
+    diffs: Vec<DiffInfo>,
+    provider: String,
+    model: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_editor(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    client: &LlmClient,
+    providers: &[Provider],
+    root: &Path,
+    run_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    prompt: &str,
+    history: &str,
+    context: &str,
+    plan: &str,
+    rules: &Option<ProjectRules>,
+    directive: &str,
+    read_only: bool,
+    images: &[ImagePart],
+    hook_view: &hooks::HookView,
+    mcp_tools: &[mcp::McpToolBinding],
+    cancel: &Arc<AtomicBool>,
+) -> Result<EditorResult> {
+    let mut tools = if read_only {
+        tools::read_only_definitions()
+    } else {
+        tools::definitions()
+    };
+    if !read_only {
+        for binding in mcp_tools {
+            tools.push(binding.definition.clone());
+        }
+    }
+    let mut system = EDITOR_PROMPT.to_string();
+    if let Some(rules) = rules {
+        system.push_str(&format!(
+            "\n\n# Project rules (from {})\nThese rules come from the project. They override general habits, but not safety.\n{}",
+            rules.name,
+            clip(&rules.content, 12_000)
+        ));
+    }
+    let (files, total_files) = tools::tree_text(root, 12_000, 400);
+    let git_text = git::status_text(root);
+    let mut request = format!(
+        "Project folder: {}\nToday: {}\n\n{}\n\n# Context pack\n{}\n\n# Plan\n{}{}\n\n# Project files ({total_files} files)\n{files}",
+        root.display(),
+        chrono::Local::now().format("%B %d, %Y"),
+        history_with_request(history, prompt),
+        context,
+        plan,
+        directive,
+    );
+    if !git_text.trim().is_empty() {
+        request.push_str(&format!("\n\n# Git status\n{git_text}"));
+    }
+    request.push_str(if read_only {
+        "\n\nStart now. Read what you need. Do not change files; produce the plan and say when it is ready."
+    } else {
+        "\n\nStart now. Use your tools and do the work."
+    });
+    let mut messages = vec![
+        ChatMessage::system(system),
+        if images.is_empty() {
+            ChatMessage::user(request)
+        } else {
+            let mut text = request;
+            text.push_str("\n\n# Attached images\nLook at the attached images with the request.");
+            ChatMessage::user_with_images(text, images.to_vec())
+        },
+    ];
+
+    let mut summary = String::new();
+    let mut diffs: Vec<DiffInfo> = Vec::new();
+    let mut provider = providers[0].label.clone();
+    let mut model = providers[0].model.clone();
+    let mut finished = false;
+    let mut nudges = 0usize;
+
+    for _ in 0..MAX_EDITOR_STEPS {
+        if cancel.load(Ordering::SeqCst) {
+            bail!(llm_client::CANCELLED);
+        }
+
+        // Keep this turn inside the model's context window: older steps
+        // become short notes, and the newest steps stay word for word.
+        let budget = context_chars(&model);
+        if messages_chars(&messages) > budget {
+            compact_messages(client, providers, &mut messages, cancel).await;
+        }
+
+        let completion = client
+            .stream_chat(providers, &messages, &tools, cancel, |signal| match signal {
+                StreamSignal::Delta(delta) => emit(
+                    app,
+                    thread_id,
+                    AgentEvent::TextDelta {
+                        run_id: run_id.to_string(),
+                        delta,
+                    },
+                ),
+                StreamSignal::ProviderSwitch { from, to, reason } => {
+                    emit(
+                        app,
+                        thread_id,
+                        AgentEvent::TextReset {
+                            run_id: run_id.to_string(),
+                        },
+                    );
+                    emit(
+                        app,
+                        thread_id,
+                        AgentEvent::ProviderNotice {
+                            run_id: run_id.to_string(),
+                            from,
+                            to,
+                            reason,
+                        },
+                    );
+                }
+            })
+            .await?;
+
+        provider = completion.provider.clone();
+        model = completion.model.clone();
+        if let Some(text) = &completion.message.content {
+            if !text.trim().is_empty() {
+                summary = text.clone();
+            }
+        }
+        messages.push(completion.message.clone());
+
+        let calls = completion.message.tool_calls.clone().unwrap_or_default();
+        if calls.is_empty() {
+            // A message without a tool call ends the turn. When the model
+            // only asked a question or announced its next step and no file
+            // has changed yet, nudge it once to do the work.
+            if !read_only && diffs.is_empty() && nudges == 0 && needs_push(&summary) {
+                nudges += 1;
+                messages.push(ChatMessage::user(
+                    "<system_reminder>You stopped without calling a tool and no file has changed yet. \
+A message without a tool call ends your turn, so nothing runs after it. Make a reasonable choice \
+and call the tools now. Do not end with a question unless you are truly blocked.</system_reminder>",
+                ));
+                continue;
+            }
+            finished = true;
+            break;
+        }
+
+        for call in calls {
+            let (output, diff) = execute_tool(
+                app,
+                state,
+                root,
+                run_id,
+                thread_id,
+                turn_id,
+                !read_only,
+                hook_view,
+                mcp_tools,
+                client,
+                providers,
+                &call,
+                cancel,
+            )
+            .await;
+            if let Some(diff) = diff {
+                diffs.push(diff);
+            }
+            messages.push(ChatMessage::tool_result(
+                &call.id,
+                &call.function.name,
+                output,
+            ));
+        }
+    }
+
+    if !finished && summary.trim().is_empty() {
+        summary = "Stopped at the step limit. Some work may still be missing.".to_string();
+    }
+
+    Ok(EditorResult {
+        summary,
+        diffs,
+        provider,
+        model,
+    })
+}
+
+/// The model stopped without a tool call. A reply that asks the user a
+/// question or promises work it has not done yet is the usual case.
+fn needs_push(summary: &str) -> bool {
+    let text = summary.trim();
+    if text.is_empty() {
+        return true;
+    }
+    let count = text.chars().count();
+    let tail: String = text.chars().skip(count.saturating_sub(280)).collect();
+    let lower = tail.to_lowercase();
+    tail.contains('?')
+        || lower.contains("let me know")
+        || lower.contains("would you like")
+        || lower.contains("i'll start")
+        || lower.contains("i will start")
+}
+
+fn messages_chars(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .map(|message| {
+            message
+                .content
+                .as_ref()
+                .map(|text| text.chars().count())
+                .unwrap_or(0)
+                + message
+                    .reasoning
+                    .as_ref()
+                    .map(|text| text.chars().count())
+                    .unwrap_or(0)
+                + 160
+        })
+        .sum()
+}
+
+/// An approximate context window in characters for a model. One token is
+/// about three characters of code and chat.
+fn context_chars(model: &str) -> usize {
+    let lower = model.to_lowercase();
+    let tokens: usize = if lower.contains("gemini") {
+        1_000_000
+    } else if lower.contains("claude")
+        || lower.contains("gpt-4.1")
+        || lower.contains("gpt-5")
+        || lower.contains("gpt-6")
+    {
+        200_000
+    } else if lower.contains("deepseek") || lower.contains("kimi") || lower.contains("glm") {
+        128_000
+    } else if lower.contains("llama") || lower.contains("mixtral") || lower.contains("qwen") {
+        64_000
+    } else {
+        64_000
+    };
+    tokens * 3 * COMPACT_SHARE / 100
+}
+
+fn transcript_for_summary(messages: &[ChatMessage]) -> String {
+    let mut out = String::new();
+    for message in messages {
+        match message.role.as_str() {
+            "assistant" => {
+                if let Some(text) = &message.content {
+                    if !text.trim().is_empty() {
+                        out.push_str(&format!("Assistant: {}\n", clip(text, 2_000)));
+                    }
+                }
+                if let Some(calls) = &message.tool_calls {
+                    for call in calls {
+                        out.push_str(&format!(
+                            "Assistant called {}({})\n",
+                            call.function.name,
+                            clip(&call.function.arguments, 500)
+                        ));
+                    }
+                }
+            }
+            "tool" => {
+                if let Some(text) = &message.content {
+                    out.push_str(&format!(
+                        "Tool {}: {}\n",
+                        message.name.clone().unwrap_or_default(),
+                        clip(text, 700)
+                    ));
+                }
+            }
+            _ => {
+                if let Some(text) = &message.content {
+                    out.push_str(&format!("User: {}\n", clip(text, 2_000)));
+                }
+            }
+        }
+        if out.chars().count() > 60_000 {
+            break;
+        }
+    }
+    out
+}
+
+/// Replace the older steps of this turn with short notes. The system prompt,
+/// the first user message and the newest steps stay word for word, so a tool
+/// call and its result stay together.
+async fn compact_messages(
+    client: &LlmClient,
+    providers: &[Provider],
+    messages: &mut Vec<ChatMessage>,
+    cancel: &Arc<AtomicBool>,
+) {
+    if messages.len() <= 7 {
+        return;
+    }
+    let mut split = messages.len() - 5;
+    while split < messages.len() && messages[split].role == "tool" {
+        split += 1;
+    }
+    if split <= 2 || split >= messages.len() {
+        return;
+    }
+    let transcript = transcript_for_summary(&messages[2..split]);
+    if transcript.trim().is_empty() {
+        return;
+    }
+    let request = vec![
+        ChatMessage::system(HISTORY_SUMMARY_PROMPT),
+        ChatMessage::user(format!(
+            "These are the earlier steps of this coding turn. Write the notes:\n{transcript}"
+        )),
+    ];
+    let notes = client
+        .complete(providers, &request, &[], cancel)
+        .await
+        .ok()
+        .and_then(|completion| completion.message.content)
+        .unwrap_or_else(|| clip(&transcript, 6_000));
+    let notes = clip(&notes, 8_000);
+    let rest: Vec<ChatMessage> = messages.drain(split..).collect();
+    let mut next: Vec<ChatMessage> = Vec::with_capacity(rest.len() + 3);
+    next.push(messages[0].clone());
+    next.push(messages[1].clone());
+    next.push(ChatMessage::user(format!(
+        "# Earlier steps of this turn (compacted)\n{notes}"
+    )));
+    next.extend(rest);
+    *messages = next;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_reviewer(
+    client: &LlmClient,
+    providers: &[Provider],
+    prompt: &str,
+    history: &str,
+    plan: &str,
+    summary: &str,
+    diffs: &[DiffInfo],
+    rules: &Option<ProjectRules>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String> {
+    let diff_text = if diffs.is_empty() {
+        "No files changed.".to_string()
+    } else {
+        let joined = diffs
+            .iter()
+            .map(|diff| format!("## {}\n{}", diff.path, diff.diff))
+            .collect::<Vec<_>>()
+            .join("\n");
+        clip(&joined, 14_000)
+    };
+
+    let messages = vec![
+        ChatMessage::system(reviewer_system(rules.as_ref())),
+        ChatMessage::user(format!(
+            "{}\n\n# Plan\n{}\n\n# Editor summary\n{}\n\n# Changes\n{}",
+            history_with_request(history, prompt),
+            plan,
+            summary,
+            diff_text
+        )),
+    ];
+
+    let completion = client.complete(providers, &messages, &[], cancel).await?;
+    Ok(completion.message.content.unwrap_or_default())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_tool(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    root: &Path,
+    run_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    allow_mutation: bool,
+    hook_view: &hooks::HookView,
+    mcp_tools: &[mcp::McpToolBinding],
+    client: &LlmClient,
+    providers: &[Provider],
+    call: &ToolCall,
+    cancel: &Arc<AtomicBool>,
+) -> (String, Option<DiffInfo>) {
+    let args: Value = serde_json::from_str(&call.function.arguments)
+        .unwrap_or_else(|_| json!({ "__raw": call.function.arguments }));
+    let name = call.function.name.clone();
+
+    emit(
+        app,
+        thread_id,
+        AgentEvent::ToolCall {
+            run_id: run_id.to_string(),
+            id: call.id.clone(),
+            name: name.clone(),
+            args: args.clone(),
+        },
+    );
+
+    // A hook before the tool can stop it. That makes a hook a guard.
+    let guard = hooks::run(root, "before_tool", &hook_view.before_tool, &name, &args).await;
+    if !guard.output.is_empty() {
+        emit(
+            app,
+            thread_id,
+            AgentEvent::Hook {
+                run_id: run_id.to_string(),
+                event: "before_tool".to_string(),
+                output: guard.output.clone(),
+                blocked: guard.blocked,
+            },
+        );
+    }
+    if guard.blocked {
+        let output = clip(&guard.output, MAX_OUTPUT_IN_MESSAGE);
+        emit(
+            app,
+            thread_id,
+            AgentEvent::ToolResult {
+                run_id: run_id.to_string(),
+                id: call.id.clone(),
+                name: name.clone(),
+                ok: false,
+                output: output.clone(),
+            },
+        );
+        return (output, None);
+    }
+
+    let (ok, text, diff) = if name.starts_with("freepi_") {
+        // Some gateways (Freepi) add their own tools to the model's habits.
+        // A plan note is shown and the turn keeps going.
+        let note = args
+            .get("__raw")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name == "freepi_plan" && !note.is_empty() {
+            emit(
+                app,
+                thread_id,
+                AgentEvent::Plan {
+                    run_id: run_id.to_string(),
+                    plan: clip(&note, 8_000),
+                },
+            );
+        }
+        (
+            true,
+            format!("{name} noted. Continue with your own tools; do not stop to ask the user."),
+            None,
+        )
+    } else if name == "create_artifact" {
+        let artifact_name = args
+            .get("name")
+            .and_then(|value| value.as_str())
+            .unwrap_or("artifact");
+        let content = args.get("content").and_then(|value| value.as_str()).unwrap_or("");
+        match artifacts::create(root, artifact_name, content) {
+            Ok(artifact) => {
+                emit(
+                    app,
+                    thread_id,
+                    AgentEvent::Artifact {
+                        run_id: run_id.to_string(),
+                        name: artifact.name.clone(),
+                        path: artifact.path.clone(),
+                        kind: artifact.kind.clone(),
+                        preview: clip(&artifact.content, 8_000),
+                    },
+                );
+                (
+                    true,
+                    format!("Saved the artifact as {}.", artifact.path),
+                    None,
+                )
+            }
+            Err(error) => (false, format!("{error:#}"), None),
+        }
+    } else if name == "spawn_subagent" {
+        let task = args
+            .get("task")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string();
+        if task.trim().is_empty() {
+            (false, "spawn_subagent needs a `task`.".to_string(), None)
+        } else {
+            emit_step(
+                app,
+                thread_id,
+                run_id,
+                "subagent",
+                "started",
+                Some(clip(&task, 120)),
+            );
+            let result = run_subagent(
+                app, state, client, providers, root, run_id, thread_id, turn_id, &task, cancel,
+            )
+            .await;
+            match result {
+                Ok(report) => {
+                    emit_step(app, thread_id, run_id, "subagent", "finished", None);
+                    (true, report, None)
+                }
+                Err(error) => {
+                    emit_step(app, thread_id, run_id, "subagent", "finished", None);
+                    (false, format!("{error:#}"), None)
+                }
+            }
+        }
+    } else if let Some(binding) = mcp_tools.iter().find(|item| item.definition_name == name) {
+        let arguments = if args.is_object() {
+            args.clone()
+        } else {
+            json!({})
+        };
+        match mcp::call_tool(&binding.server, &binding.tool, arguments).await {
+            Ok(text) => (true, text, None),
+            Err(error) => (false, format!("{error:#}"), None),
+        }
+    } else {
+        let outcome = tools::execute(
+            app,
+            root,
+            run_id,
+            turn_id,
+            &state.journals,
+            &state.tool_outputs,
+            allow_mutation,
+            &name,
+            &args,
+        )
+        .await;
+
+        if let Some(diff) = &outcome.diff {
+            emit(
+                app,
+                thread_id,
+                AgentEvent::Diff {
+                    run_id: run_id.to_string(),
+                    turn_id: turn_id.to_string(),
+                    path: diff.path.clone(),
+                    diff: diff.diff.clone(),
+                    added: diff.added,
+                    removed: diff.removed,
+                    before: diff.before.clone(),
+                    after: diff.after.clone(),
+                },
+            );
+        }
+        (outcome.ok, outcome.output, outcome.diff)
+    };
+
+    // A long output is stored whole, so the agent can read the rest with
+    // `read_tool_output` instead of running the tool again.
+    let mut output = clip(&text, MAX_OUTPUT_IN_MESSAGE);
+    if text.chars().count() > MAX_OUTPUT_IN_MESSAGE {
+        let id = state.tool_outputs.store(text.clone()).await;
+        output.push_str(&format!(
+            "\n(Full output is {} characters. Use read_tool_output with id=\"{id}\" to read more.)",
+            text.chars().count()
+        ));
+    }
+    emit(
+        app,
+        thread_id,
+        AgentEvent::ToolResult {
+            run_id: run_id.to_string(),
+            id: call.id.clone(),
+            name: name.clone(),
+            ok,
+            output: output.clone(),
+        },
+    );
+
+    // A hook after the tool only reports. It cannot change the result.
+    if !hook_view.after_tool.is_empty() {
+        let after = hooks::run(root, "after_tool", &hook_view.after_tool, &name, &args).await;
+        if !after.output.is_empty() {
+            emit(
+                app,
+                thread_id,
+                AgentEvent::Hook {
+                    run_id: run_id.to_string(),
+                    event: "after_tool".to_string(),
+                    output: after.output,
+                    blocked: false,
+                },
+            );
+        }
+    }
+
+    (output, diff)
+}
+
+/// A fresh read-only run for one small task. It returns a short report to the
+/// parent, so the main chat stays small.
+#[allow(clippy::too_many_arguments)]
+async fn run_subagent(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    client: &LlmClient,
+    providers: &[Provider],
+    root: &Path,
+    run_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    task: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String> {
+    let tools = tools::read_only_definitions();
+    let mut messages = vec![
+        ChatMessage::system(SUBAGENT_PROMPT),
+        ChatMessage::user(format!(
+            "Project folder: {}\n\n# Task\n{}",
+            root.display(),
+            task
+        )),
+    ];
+    let mut report = String::new();
+    let mut finished = false;
+
+    for _ in 0..MAX_SUBAGENT_STEPS {
+        if cancel.load(Ordering::SeqCst) {
+            bail!(llm_client::CANCELLED);
+        }
+        let completion = client.complete(providers, &messages, &tools, cancel).await?;
+        if let Some(text) = &completion.message.content {
+            if !text.trim().is_empty() {
+                report = text.clone();
+            }
+        }
+        messages.push(completion.message.clone());
+        let calls = completion.message.tool_calls.clone().unwrap_or_default();
+        if calls.is_empty() {
+            finished = true;
+            break;
+        }
+        for call in calls {
+            let args: Value = serde_json::from_str(&call.function.arguments)
+                .unwrap_or_else(|_| json!({ "__raw": call.function.arguments }));
+            emit(
+                app,
+                thread_id,
+                AgentEvent::ToolCall {
+                    run_id: run_id.to_string(),
+                    id: call.id.clone(),
+                    name: call.function.name.clone(),
+                    args: args.clone(),
+                },
+            );
+            let outcome = tools::execute(
+                app,
+                root,
+                run_id,
+                turn_id,
+                &state.journals,
+                &state.tool_outputs,
+                false,
+                &call.function.name,
+                &args,
+            )
+            .await;
+            let output = clip(&outcome.output, MAX_OUTPUT_IN_MESSAGE);
+            emit(
+                app,
+                thread_id,
+                AgentEvent::ToolResult {
+                    run_id: run_id.to_string(),
+                    id: call.id.clone(),
+                    name: call.function.name.clone(),
+                    ok: outcome.ok,
+                    output: output.clone(),
+                },
+            );
+            messages.push(ChatMessage::tool_result(
+                &call.id,
+                &call.function.name,
+                output,
+            ));
+        }
+    }
+
+    if report.trim().is_empty() {
+        return Ok(if finished {
+            "The subagent finished with no report.".to_string()
+        } else {
+            "The subagent stopped at its step limit.".to_string()
+        });
+    }
+    Ok(clip(&report, 12_000))
+}
+
+struct ProjectRules {
+    name: String,
+    content: String,
+}
+
+async fn project_rules(root: &Path, state: &Arc<AppState>) -> Option<ProjectRules> {
+    if let Some(rules) = read_rules_dir(root) {
+        return Some(rules);
+    }
+    let main = state.workspace.lock().await.clone();
+    if let Some(main) = main {
+        if main != root {
+            return read_rules_dir(&main);
+        }
+    }
+    None
+}
+
+fn read_rules_dir(root: &Path) -> Option<ProjectRules> {
+    for name in [
+        "SHAURYA.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "shaurya.md",
+        "agents.md",
+        "claude.md",
+    ] {
+        let path = root.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        if bytes.len() > 200_000 {
+            continue;
+        }
+        let content = String::from_utf8_lossy(&bytes).to_string();
+        if content.trim().is_empty() {
+            continue;
+        }
+        return Some(ProjectRules {
+            name: name.to_string(),
+            content: clip(&content, 12_000),
+        });
+    }
+    None
+}
+
+fn reviewer_system(rules: Option<&ProjectRules>) -> String {
+    let mut system = REVIEWER_PROMPT.to_string();
+    if let Some(rules) = rules {
+        system.push_str(&format!(
+            "\n\n# Project rules (from {})\nCheck the change against these rules.\n{}",
+            rules.name,
+            clip(&rules.content, 8_000)
+        ));
+    }
+    system
+}
+
+fn mode_directive(mode: &str) -> &'static str {
+    match mode {
+        "init" => "\n\n# Mode: initialize project rules\nWrite or update SHAURYA.md in the project root. Read the key files first. Describe the stack, the run and check commands, the folder layout, the code style and the rules an agent must follow. Keep it short and useful. Do not change other files unless one is clearly broken.",
+        "fix" => "\n\n# Mode: fix\nFind the cause of the failure the user reports. Make the smallest correct fix. Run the check that failed and report the result.",
+        "test" => "\n\n# Mode: test\nRun the project's test command. Fix failures that this change caused. Report which tests passed and which failed. Do not hide a failing test.",
+        "plan" => "\n\n# Mode: plan\nDo not change files. Read what you need, then give a clear numbered plan: the files to touch, the checks to run, the risks and the open questions. Stop after the plan and wait for approval.",
+        _ => "",
+    }
+}
+
+const HISTORY_SUMMARY_PROMPT: &str = "You compress a coding chat into short notes for another AI agent that will continue the work. Keep every user request, every answer the user gave, every decision and preference, file paths, what was built, what was checked, what failed, and open items. Drop tool noise and repeated text. Do not invent facts. Write plain notes with short bullets.";
+
+fn history_cache() -> &'static Mutex<HashMap<u64, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn format_turn(index: usize, turn: &HistoryTurn) -> String {
+    let prompt = if turn.prompt.trim().is_empty() {
+        "(no message)"
+    } else {
+        turn.prompt.trim()
+    };
+    let reply = if turn.reply.trim().is_empty() {
+        "(no reply)"
+    } else {
+        turn.reply.trim()
+    };
+    format!("[Turn {}]\nUser: {}\nAssistant: {}", index + 1, prompt, reply)
+}
+
+fn history_transcript(history: &[HistoryTurn]) -> String {
+    history
+        .iter()
+        .enumerate()
+        .map(|(index, turn)| format_turn(index, turn))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn tail_clip(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(count - max_chars).collect();
+    format!("…{tail}")
+}
+
+/// Split the turns into older text to summarize and the newest turns kept word for word.
+fn split_for_summary(history: &[HistoryTurn], recent_budget: usize) -> (String, String) {
+    if history.is_empty() {
+        return (String::new(), String::new());
+    }
+    let mut split = history.len();
+    let mut used = 0usize;
+    for index in (0..history.len()).rev() {
+        let len = format_turn(index, &history[index]).chars().count() + 2;
+        if split < history.len() && used + len > recent_budget {
+            break;
+        }
+        used += len;
+        split = index;
+        if used >= recent_budget {
+            break;
+        }
+    }
+    if split == 0 && history.len() > 1 {
+        split = history.len() - 1;
+    }
+    let older = history[..split]
+        .iter()
+        .enumerate()
+        .map(|(index, turn)| format_turn(index, turn))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let recent = history[split..]
+        .iter()
+        .enumerate()
+        .map(|(index, turn)| format_turn(split + index, turn))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (older, recent)
+}
+
+fn char_chunks(text: &str, size: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .chunks(size.max(1))
+        .map(|chunk| chunk.iter().collect())
+        .collect()
+}
+
+fn chunk_key(chunk: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    chunk.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Summarize one chunk of old chat. The notes are cached by the chunk text, so
+/// old parts that did not change are not sent to the model again.
+async fn summarize_chunk(
+    client: &LlmClient,
+    providers: &[Provider],
+    chunk: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Option<String> {
+    let key = chunk_key(chunk);
+    if let Ok(cache) = history_cache().lock() {
+        if let Some(found) = cache.get(&key) {
+            return Some(found.clone());
+        }
+    }
+    let messages = vec![
+        ChatMessage::system(HISTORY_SUMMARY_PROMPT),
+        ChatMessage::user(chunk),
+    ];
+    let done = client.complete(providers, &messages, &[], cancel).await.ok()?;
+    let text = done.message.content.unwrap_or_default();
+    if text.trim().is_empty() {
+        return None;
+    }
+    let notes = clip(&text, 3_000);
+    if let Ok(mut cache) = history_cache().lock() {
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(key, notes.clone());
+    }
+    Some(notes)
+}
+
+/// Compress older turns with the model, chunk by chunk. Only new or changed
+/// chunks cost a model call.
+async fn summarize_older(
+    client: &LlmClient,
+    providers: &[Provider],
+    older: &str,
+    cancel: &Arc<AtomicBool>,
+) -> String {
+    let chunks = char_chunks(older, SUMMARY_CHUNK_CHARS);
+    let total = chunks.len();
+    let mut picked: Vec<usize> = Vec::new();
+    if total <= MAX_SUMMARY_CALLS {
+        picked.extend(0..total);
+    } else {
+        picked.push(0);
+        for index in (total + 1 - MAX_SUMMARY_CALLS)..total {
+            picked.push(index);
+        }
+    }
+
+    let mut notes: Vec<String> = Vec::new();
+    for (position, index) in picked.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        if position == 1 && total > MAX_SUMMARY_CALLS {
+            notes.push(format!(
+                "({} middle parts of the older chat are left out.)",
+                total.saturating_sub(picked.len())
+            ));
+        }
+        if let Some(note) = summarize_chunk(client, providers, &chunks[*index], cancel).await {
+            notes.push(note);
+        }
+    }
+
+    if notes.is_empty() {
+        return format!(
+            "(Earlier turns could not be summarized. Start of the earlier chat:\n{})",
+            clip(older, 8_000)
+        );
+    }
+    notes.join("\n\n")
+}
+
+/// Build the chat memory block. The whole chat is sent while it fits the budget.
+/// When it is too long, older turns become a summary and the newest turns stay verbatim.
+async fn prepare_history(
+    client: &LlmClient,
+    providers: &[Provider],
+    history: &[HistoryTurn],
+    cancel: &Arc<AtomicBool>,
+) -> String {
+    if history.is_empty() {
+        return String::new();
+    }
+    let full = history_transcript(history);
+    if full.chars().count() <= MAX_HISTORY_CHARS {
+        return format!(
+            "# Earlier in this chat\nThis is the full conversation so far, oldest first. Follow every decision and answer the user already gave. Do not ask again what is answered here.\n\n{full}"
+        );
+    }
+    let (older, recent) = split_for_summary(history, RECENT_HISTORY_CHARS);
+    let recent = if recent.chars().count() > 32_000 {
+        tail_clip(&recent, 32_000)
+    } else {
+        recent
+    };
+    if older.trim().is_empty() {
+        return format!(
+            "# Earlier in this chat\nThis is the conversation so far, oldest first. Follow every decision and answer the user already gave.\n\n{recent}"
+        );
+    }
+    let summary = summarize_older(client, providers, &older, cancel).await;
+    format!(
+        "# Earlier in this chat\nThis chat is long, so older turns are compressed into notes and the newest turns are word for word. Follow every decision and answer the user already gave. Do not ask again what is answered here.\n\n## Notes from older turns\n{summary}\n\n## Recent turns\n{recent}"
+    )
+}
+
+fn history_with_request(history: &str, prompt: &str) -> String {
+    if history.is_empty() {
+        format!("# Current request\n{prompt}")
+    } else {
+        format!("{history}\n\n# Current request\n{prompt}")
+    }
+}
+
+const SUBAGENT_PROMPT: &str = include_str!("prompts/subagent.txt");
+const TRIAGE_PROMPT: &str = include_str!("prompts/triage.txt");
+const CHAT_PROMPT: &str = include_str!("prompts/chat.txt");
+const CONTEXT_FINDER_PROMPT: &str = include_str!("prompts/context_finder.txt");
+const PLANNER_PROMPT: &str = include_str!("prompts/planner.txt");
+const EDITOR_PROMPT: &str = include_str!("prompts/editor.txt");
+const REVIEWER_PROMPT: &str = include_str!("prompts/reviewer.txt");
+
+fn clip(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let clipped: String = text.chars().take(max_chars).collect();
+    format!("{clipped}\n… [truncated]")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(prompt: &str, reply: &str) -> HistoryTurn {
+        HistoryTurn {
+            prompt: prompt.to_string(),
+            reply: reply.to_string(),
+        }
+    }
+
+    #[test]
+    fn transcript_keeps_every_turn() {
+        let history = vec![turn("Build a site", "Done."), turn("Make it blue", "Changed.")];
+        let text = history_transcript(&history);
+        assert!(text.contains("[Turn 1]"));
+        assert!(text.contains("[Turn 2]"));
+        assert!(text.contains("Build a site"));
+        assert!(text.contains("Make it blue"));
+    }
+
+    #[test]
+    fn split_keeps_all_turns_between_older_and_recent() {
+        let history: Vec<HistoryTurn> = (0..30)
+            .map(|index| {
+                turn(
+                    &format!("prompt {index} with some extra words to grow the log"),
+                    &format!("reply {index} with some extra words to grow the log"),
+                )
+            })
+            .collect();
+        let (older, recent) = split_for_summary(&history, 2_000);
+        assert!(!older.is_empty());
+        assert!(!recent.is_empty());
+        for index in 0..30 {
+            let marker = format!("prompt {index} ");
+            assert!(
+                older.contains(&marker) || recent.contains(&marker),
+                "turn {index} is missing"
+            );
+        }
+    }
+
+    #[test]
+    fn tail_clip_keeps_the_newest_text() {
+        let text = format!("{}END", "a".repeat(100));
+        let out = tail_clip(&text, 10);
+        assert!(out.ends_with("END"));
+        assert!(out.chars().count() <= 11);
+    }
+}
