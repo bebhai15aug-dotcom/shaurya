@@ -384,14 +384,18 @@ Parallel sessions each run their own pipeline with their own root folder.
 | `spawn_subagent` | Give a read-only task to a fresh subagent and get a short report |
 | `create_artifact` | Write a report, chart or page to `shaurya-artifacts/` |
 
-A turn keeps its context: after a long run the older steps are compacted into
-notes, and the newest steps stay word for word. On a small project (40 files or
-fewer) the Context Finder step is skipped, and the Diff Reviewer runs only when
-files changed. The Planner may read files with the read-only tools before it
-writes the plan. The Editor has 400 steps (the subagent 100); the request shows
-how many steps are left and the line is refreshed every step. Project rules
-are read from `SHAURYA.md`, `AGENTS.md`, `CLAUDE.md` or `.knowledge.md` in the
-project folder.
+A turn keeps its context: when a turn reaches 80 % of the model's window the
+older steps are replaced by a structured summary — Objective, Requirements,
+Decisions, Work State (Completed / Active / Blocked), Next Move, Relevant
+Files, Important Context, Latest Exchange — and the newest steps stay word for
+word. On a small project (40 files or fewer) the Context Finder step is
+skipped, and the Diff Reviewer runs only when files changed. The Planner may
+read files with the read-only tools before it writes the plan. The Editor has
+400 steps (the subagent 100); the request shows how many steps are left and
+the line is refreshed every step. Project rules are read from `SHAURYA.md`,
+`AGENTS.md`, `CLAUDE.md` or `.knowledge.md` in the project folder. If the
+Editor stops with open to-dos left (after finishing at least one), it is
+nudged up to three times to continue, until the list stops changing.
 
 Thinking text from reasoning models is kept, sent back with the next step, and
 shown in a collapsible Thinking block under the reply. `<think>` blocks, raw

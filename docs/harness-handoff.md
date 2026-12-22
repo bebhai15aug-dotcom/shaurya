@@ -247,6 +247,21 @@ yet (`node tools/release/build.mjs` again, then copy to `/Applications`).
   change unless asked; the step-budget line points at the request line.
 - README updated; version 0.6.1; 38 tests pass.
 
+## 0.7.0 — Phase 2 of next-plan (22 Dec ~17:00)
+
+- Compaction: `COMPACT_SHARE` 60 → 80; `compact_messages` now uses
+  `COMPACT_SUMMARY_PROMPT` (Freebuff's format: Objective / Requirements /
+  Decisions / Work State · Completed · Active · Blocked / Next Move /
+  Relevant Files / Important Context / Latest Exchange) and keeps up to
+  12 000 chars of summary. The note becomes "# Summary of the earlier steps of
+  this turn (compacted)".
+- Todo follow-up nudge: `run_editor` records the latest `write_todos` list
+  (`parse_todos`). On a tool-less stop with at least one done item and open
+  items, it pushes `todo_nudge_message` (Freebuff's text) up to
+  `MAX_TODO_NUDGES = 3`, stopping when the list did not change
+  (`todo_should_nudge`).
+- README and version 0.7.0; 40 tests pass.
+
 ## Next steps
 
 1. In the app: run the CRM-style prompt with Free PI AI active. Expect all

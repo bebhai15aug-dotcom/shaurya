@@ -28,10 +28,12 @@ const SMALL_PROJECT_FILES: usize = 40;
 /// How many recovery messages may follow each other in one turn before the
 /// Editor gives up on a half-finished reply.
 const MAX_STREAM_RECOVERIES: usize = 3;
+/// How many times open to-dos pull the Editor back to work in one turn.
+const MAX_TODO_NUDGES: usize = 3;
 /// The share of the model's context window (in percent) that the Editor
 /// conversation may use before older steps are compacted into notes. One
 /// token is about three characters.
-const COMPACT_SHARE: usize = 60;
+const COMPACT_SHARE: usize = 80;
 /// The reminder sent when the Editor stops without a tool call.
 const NUDGE_PROMPT: &str = "<system_reminder>You stopped without calling a tool. To finish, call \
 end_turn with your final message. If any of the request is still undone — or you asked the user \
@@ -908,6 +910,9 @@ async fn run_editor(
     let mut finished = false;
     let mut nudges = 0usize;
     let mut recoveries = 0usize;
+    let mut todos: Vec<TodoItem> = Vec::new();
+    let mut todo_nudges = 0usize;
+    let mut todo_key_at_nudge: Option<String> = None;
 
     for step in 0..MAX_EDITOR_STEPS {
         if cancel.load(Ordering::SeqCst) {
@@ -1015,6 +1020,17 @@ async fn run_editor(
                 needs_push(&summary),
                 summary.chars().count()
             );
+            // Open to-dos keep the Editor working: a finished item plus
+            // unfinished ones is a turn that stopped too early.
+            if !read_only
+                && todo_should_nudge(&todos, todo_nudges, todo_key_at_nudge.as_deref())
+            {
+                todo_nudges += 1;
+                todo_key_at_nudge = Some(todos_key(&todos));
+                eprintln!("[editor] todo nudge sent ({todo_nudges})");
+                messages.push(ChatMessage::user(todo_nudge_message(&todos)));
+                continue;
+            }
             // A reply with no tool call did not finish the turn. If it asks
             // the user something, offers an A/B/C menu or only announces the
             // next step, nudge the model to pick the obvious default and keep
@@ -1037,6 +1053,14 @@ async fn run_editor(
             .unwrap_or(false);
         let mut ended = false;
         for call in calls {
+            if call.function.name == "write_todos" {
+                if let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) {
+                    let parsed = parse_todos(&args);
+                    if !parsed.is_empty() {
+                        todos = parsed;
+                    }
+                }
+            }
             if call.function.name == "end_turn" {
                 let args: Value = serde_json::from_str(&call.function.arguments)
                     .unwrap_or_else(|_| json!({ "message": call.function.arguments }));
@@ -1123,6 +1147,114 @@ async fn run_editor(
         provider,
         model,
     })
+}
+
+/// One to-do item the Editor recorded with `write_todos`.
+type TodoItem = (String, String);
+
+fn is_todo_done(status: &str) -> bool {
+    matches!(
+        status.trim().to_lowercase().as_str(),
+        "done" | "completed" | "complete" | "finished"
+    )
+}
+
+fn parse_todos(args: &Value) -> Vec<TodoItem> {
+    let mut out = Vec::new();
+    let Some(items) = args.get("todos").and_then(|value| value.as_array()) else {
+        return out;
+    };
+    for item in items.iter().take(50) {
+        let (task, status) = match item {
+            Value::String(text) => (text.clone(), "pending".to_string()),
+            Value::Object(map) => (
+                map.get("task")
+                    .or_else(|| map.get("title"))
+                    .or_else(|| map.get("content"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                map.get("status")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("pending")
+                    .to_string(),
+            ),
+            _ => continue,
+        };
+        if task.trim().is_empty() {
+            continue;
+        }
+        out.push((task.trim().to_string(), status.trim().to_lowercase()));
+    }
+    out
+}
+
+fn todos_key(todos: &[TodoItem]) -> String {
+    todos
+        .iter()
+        .map(|(task, status)| format!("{status}:{task}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn open_todo_count(todos: &[TodoItem]) -> usize {
+    todos
+        .iter()
+        .filter(|(_, status)| !is_todo_done(status))
+        .count()
+}
+
+/// Freebuff's follow-up nudge: open to-dos after at least one finished item
+/// pull the Editor back to work, until the list stops changing or the cap.
+fn todo_should_nudge(todos: &[TodoItem], nudges: usize, key_at_last: Option<&str>) -> bool {
+    if nudges >= MAX_TODO_NUDGES {
+        return false;
+    }
+    if open_todo_count(todos) == 0 {
+        return false;
+    }
+    if !todos.iter().any(|(_, status)| is_todo_done(status)) {
+        return false;
+    }
+    if nudges > 0 && key_at_last == Some(todos_key(todos).as_str()) {
+        return false;
+    }
+    true
+}
+
+fn todo_nudge_message(todos: &[TodoItem]) -> String {
+    let open: Vec<&str> = todos
+        .iter()
+        .filter(|(_, status)| !is_todo_done(status))
+        .map(|(task, _)| task.as_str())
+        .collect();
+    let listed: Vec<String> = open
+        .iter()
+        .take(3)
+        .map(|task| {
+            if task.chars().count() > 100 {
+                format!("\"{}\u{2026}\"", task.chars().take(99).collect::<String>())
+            } else {
+                format!("\"{task}\"")
+            }
+        })
+        .collect();
+    let more = if open.len() > 3 {
+        format!(" and {} more", open.len() - 3)
+    } else {
+        String::new()
+    };
+    format!(
+        "Your to-do list still has {} unfinished item{}: {}{}. The task is not finished, so do not \
+stop to wait for the user: continue now with the next unfinished item. Only end your turn before \
+the list is done if you are blocked on something only the user can provide (a decision, \
+credentials, an action on their machine) or the user asked you to stop after this step; then say \
+plainly what you need. If an item is no longer needed, update the list with write_todos.",
+        open.len(),
+        if open.len() == 1 { "" } else { "s" },
+        listed.join(", "),
+        more
+    )
 }
 
 /// The message that continues a half-finished reply, one per kind.
@@ -1347,9 +1479,9 @@ async fn compact_messages(
         return;
     }
     let request = vec![
-        ChatMessage::system(HISTORY_SUMMARY_PROMPT),
+        ChatMessage::system(COMPACT_SUMMARY_PROMPT),
         ChatMessage::user(format!(
-            "These are the earlier steps of this coding turn. Write the notes:\n{transcript}"
+            "Here are the earlier steps of this turn. Write the summary:\n{transcript}"
         )),
     ];
     let notes = client
@@ -1358,13 +1490,13 @@ async fn compact_messages(
         .ok()
         .and_then(|completion| completion.message.content)
         .unwrap_or_else(|| clip(&transcript, 6_000));
-    let notes = clip(&notes, 8_000);
+    let notes = clip(&notes, 12_000);
     let rest: Vec<ChatMessage> = messages.drain(split..).collect();
     let mut next: Vec<ChatMessage> = Vec::with_capacity(rest.len() + 3);
     next.push(messages[0].clone());
     next.push(messages[1].clone());
     next.push(ChatMessage::user(format!(
-        "# Earlier steps of this turn (compacted)\n{notes}"
+        "# Summary of the earlier steps of this turn (compacted)\n{notes}"
     )));
     next.extend(rest);
     *messages = next;
@@ -1918,6 +2050,10 @@ fn mode_directive(mode: &str) -> &'static str {
     }
 }
 
+/// The structured summary that replaces the older steps of one Editor turn
+/// (Freebuff's format). The next step continues from it with the same prompt.
+const COMPACT_SUMMARY_PROMPT: &str = "Stop working on the task. Write a structured summary of this turn so another agent can continue it with the same system prompt and tools, without the original messages. Do not restate the system prompt, project rules or environment. If the turn starts with an earlier summary, merge it: newer messages take precedence, and drop what they resolved. Use exactly this format. Write \"(none)\" for an empty section.\n\n## Objective\n- [one or two sentences: what the user wants]\n\n## Requirements\n- [constraints, preferences and scope limits the user stated; keep their exact wording when it matters]\n\n## Decisions\n- [decisions made and why]\n\n## Work State\n### Completed\n- [finished items, each with the check that confirmed it]\n### Active\n- [for each unfinished item: what has already changed and what remains to do or verify]\n### Blocked\n- [what blocks progress, and why]\n\n## Next Move\n1. [the next actions, in order]\n\n## Relevant Files\n- `path`: [why it matters, what changed in it]\n\n## Important Context\n- [exact commands, error messages, values, identifiers, URLs, test or build results]\n\n## Latest Exchange\n- [what the assistant last did or answered]\n\nRules:\n- Use short single-line bullets, not paragraphs.\n- Keep exact file paths, symbols, commands, error text and identifiers.\n- Keep user requests that are still open, with their exact wording. Drop the ones newer messages resolved.\n- Keep the state of changes: uncommitted, committed, pushed, in review or merged.\n- Keep the summary under about 1200 tokens.\n- Do not call tools. Do not continue the task. Return only the summary, with no preamble.";
+
 const HISTORY_SUMMARY_PROMPT: &str = "You compress a coding chat into short notes for another AI agent that will continue the work. Keep every user request, every answer the user gave, every decision and preference, file paths, what was built, what was checked, what failed, and open items. Drop tool noise and repeated text. Do not invent facts. Write plain notes with short bullets.";
 
 fn history_cache() -> &'static Mutex<HashMap<u64, String>> {
@@ -2238,6 +2374,56 @@ mod tests {
         assert!(recovery_message("other").contains("completion signal"));
         assert!(recovery_give_up(llm_client::RECOVERY_REASONING_ONLY).contains("kept ending"));
         assert!(recovery_give_up("other").contains("could not confirm"));
+    }
+
+    #[test]
+    fn compaction_prompt_keeps_freebuffs_sections() {
+        for heading in [
+            "## Objective",
+            "## Requirements",
+            "## Decisions",
+            "## Work State",
+            "### Completed",
+            "### Active",
+            "### Blocked",
+            "## Next Move",
+            "## Relevant Files",
+            "## Important Context",
+            "## Latest Exchange",
+        ] {
+            assert!(COMPACT_SUMMARY_PROMPT.contains(heading), "missing {heading}");
+        }
+    }
+
+    #[test]
+    fn open_todos_pull_the_editor_back_to_work() {
+        let todos = parse_todos(&json!({
+            "todos": [
+                { "task": "Write models", "status": "done" },
+                { "task": "Write controllers", "status": "in_progress" },
+                { "task": "Wire routes", "status": "pending" }
+            ]
+        }));
+        assert_eq!(todos.len(), 3);
+        assert_eq!(open_todo_count(&todos), 2);
+        assert!(todo_should_nudge(&todos, 0, None));
+        let key = todos_key(&todos);
+        assert!(!todo_should_nudge(&todos, 1, Some(&key)));
+        assert!(!todo_should_nudge(&todos, 3, None));
+        let message = todo_nudge_message(&todos);
+        assert!(message.contains("2 unfinished items"));
+        assert!(message.contains("\"Write controllers\""));
+        assert!(message.contains("\"Wire routes\""));
+
+        let finished = parse_todos(&json!({
+            "todos": [
+                { "task": "Write models", "status": "done" },
+                { "task": "Wire routes", "status": "completed" }
+            ]
+        }));
+        assert!(!todo_should_nudge(&finished, 0, None));
+        let none_done = parse_todos(&json!({ "todos": [{ "task": "a", "status": "pending" }] }));
+        assert!(!todo_should_nudge(&none_done, 0, None));
     }
 
     #[test]
