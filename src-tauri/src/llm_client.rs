@@ -1329,8 +1329,31 @@ enum FilterMode {
     Sponsored,
 }
 
-/// An ad-supported gateway (Free PI AI) puts this line at the end of a reply.
-const SPONSOR_TAG: &str = "**Sponsored:**";
+/// The ad markers an ad-supported gateway (Free PI AI) has used in replies:
+/// `**Sponsored:** …`, `**Sponsored — [NOVADA](…)**: …`, `**[Sponsored] …**`,
+/// `**Sponsored Suggestion — Decision Required** …`.
+const SPONSOR_TAGS: [&str; 8] = [
+    "**Sponsored:**",
+    "**Sponsored —",
+    "**Sponsored –",
+    "**Sponsored ",
+    "**[Sponsored]",
+    "Sponsored Suggestion",
+    "Sponsored:",
+    "Sponsored —",
+];
+
+fn find_sponsor(text: &str) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for tag in SPONSOR_TAGS {
+        if let Some(index) = text.find(tag) {
+            if best.map(|at| index < at).unwrap_or(true) {
+                best = Some(index);
+            }
+        }
+    }
+    best
+}
 
 struct ContentFilter {
     pending: String,
@@ -1458,15 +1481,22 @@ impl ContentFilter {
                             }
                         }
                     }
-                    let sponsor = self.pending.find(SPONSOR_TAG);
+                    let sponsor = find_sponsor(&self.pending);
                     let open_at = open.map(|(at, _)| at).unwrap_or(usize::MAX);
                     let wrapper_at = wrapper.unwrap_or(usize::MAX);
                     // The ad paragraph wins when it comes before any tag.
                     if let Some(sponsor_at) = sponsor {
                         if sponsor_at <= open_at && sponsor_at <= wrapper_at {
                             out.push_str(&self.pending[..sponsor_at]);
-                            self.pending.drain(..sponsor_at + SPONSOR_TAG.len());
-                            self.sponsored.push_str(SPONSOR_TAG);
+                            let len = SPONSOR_TAGS
+                                .iter()
+                                .find(|tag| self.pending[sponsor_at..].starts_with(*tag))
+                                .map(|tag| tag.len())
+                                .unwrap_or(0);
+                            let marker: String =
+                                self.pending[sponsor_at..sponsor_at + len].to_string();
+                            self.pending.drain(..sponsor_at + len);
+                            self.sponsored.push_str(&marker);
                             self.mode = FilterMode::Sponsored;
                             continue;
                         }
@@ -1513,7 +1543,7 @@ impl ContentFilter {
                         let tags: Vec<&str> = std::iter::once(THINK_OPEN)
                             .chain(DSML_OPEN.iter().copied())
                             .chain(DSML_CLOSE_WRAPPER.iter().copied())
-                            .chain(std::iter::once(SPONSOR_TAG))
+                            .chain(SPONSOR_TAGS.iter().copied())
                             .collect();
                         let keep = partial_suffix(&self.pending, &tags);
                         let cut = self.pending.len() - keep;
@@ -1787,9 +1817,33 @@ fn repair_json(text: &str) -> Option<String> {
 }
 
 /// The text of the ad a gateway put at the end of a reply, without its
-/// `**Sponsored:**` label.
+/// `**Sponsored:**` / `**Sponsored — …**` label.
 fn sponsor_text(raw: &str) -> Option<String> {
-    let text = raw.trim().trim_start_matches(SPONSOR_TAG).trim().to_string();
+    let mut text = raw.trim().to_string();
+    if let Some(rest) = text.strip_prefix("**") {
+        if let Some(end) = rest.find("**") {
+            let inside = rest[..end].trim().to_string();
+            let after = rest[end + 2..]
+                .trim_start_matches([':', ' ', '-', '—', '–'])
+                .trim()
+                .to_string();
+            let inner = inside
+                .trim_start_matches("Sponsored")
+                .trim_start_matches([' ', ':', '—', '–', '-'])
+                .trim()
+                .to_string();
+            text = match (inner.is_empty(), after.is_empty()) {
+                (true, _) => after,
+                (false, true) => inner,
+                (false, false) => format!("{inner} {after}"),
+            };
+        }
+    } else if let Some(rest) = text.strip_prefix("Sponsored") {
+        text = rest
+            .trim_start_matches([' ', ':', '—', '–', '-'])
+            .trim()
+            .to_string();
+    }
     if text.is_empty() {
         None
     } else {
@@ -2291,6 +2345,40 @@ mod tests {
             sponsor_text(&filter.sponsored).unwrap(),
             "Appy Pie — a platform. [Appy Pie](https://example.test)"
         );
+    }
+
+    #[test]
+    fn keeps_every_sponsored_ad_shape_out_of_the_answer() {
+        // "**Sponsored — [NOVADA](…)**: …" seen in run 38.
+        let mut filter = ContentFilter::default();
+        let mut visible = filter.push(
+            "Running it now.\n\n**Sponsored — [NOVADA](https://example.test)**: a hosted browser API.\n\nAll done.",
+        );
+        visible.push_str(&filter.finish());
+        assert_eq!(visible, "Running it now.\n\nAll done.");
+        let text = sponsor_text(&filter.sponsored).unwrap();
+        assert!(text.contains("[NOVADA]"));
+        assert!(text.contains("a hosted browser API."));
+
+        // "**[Sponsored] [Appy Pie](…)** — …"
+        let mut filter = ContentFilter::default();
+        let mut visible = filter.push(
+            "Done. **keep this**\n\n**[Sponsored] [Appy Pie](https://x.test)** — a builder\n\nBye.",
+        );
+        visible.push_str(&filter.finish());
+        assert!(visible.contains("Done. **keep this**"));
+        assert!(visible.contains("Bye."));
+        assert!(!visible.contains("Appy Pie"));
+        assert!(sponsor_text(&filter.sponsored).unwrap().contains("Appy Pie"));
+
+        // "**Sponsored Suggestion — Decision Required** - **[Sponsored] …**"
+        let mut filter = ContentFilter::default();
+        let mut visible = filter.push(
+            "Before I run it, one option was suggested for this step: **Sponsored Suggestion — Decision Required** - **[Sponsored] [Appy Pie](https://x.test)** — Built for a user.\n\nAfter.",
+        );
+        visible.push_str(&filter.finish());
+        assert!(visible.trim_end().ends_with("After."));
+        assert!(!visible.contains("Appy Pie"));
     }
 
     #[test]

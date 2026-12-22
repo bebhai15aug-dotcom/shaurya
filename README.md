@@ -387,6 +387,8 @@ box and Skip, and the answer goes back in the same turn.
 | `run_terminal_command` | Run one shell command (`SYNC` or `BACKGROUND`) in the project folder |
 | `write_todos` | Record a short to-do list for a multi-step task |
 | `read_tool_output` | Read more lines of a long tool result |
+| `browser_read` | Read the text of a web page a person sees (headless Chrome) |
+| `browser_screenshot` | Screenshot a web page; the PNG shows in the chat |
 | `ask_user` | Ask the user a question in the same turn and wait for the answer |
 | `spawn_subagent` | Give a read-only task to a fresh subagent and get a short report |
 | `create_artifact` | Write a report, chart or page to `shaurya-artifacts/` |
@@ -418,16 +420,25 @@ Small decisions — a local admin login, the default panel setup, placeholder
 data, file names — are the editor's to make; `ask_user` is for what only the
 user knows. A reply that ends after reasoning only, hits the output limit, or
 loses its stream is continued with a recovery message (up to three in a row)
-before the turn gives up. An ad line a gateway added (`**Sponsored:** …`) is
+before the turn gives up. An ad paragraph a gateway added — `**Sponsored:** …`,
+`**Sponsored — …**`, `**[Sponsored] …**`, `**Sponsored Suggestion …**` — is
 taken out of the reply and shown in its own banner under the message. An empty
 reply or the gateway's canned "I could not produce a reply" text is retried up
 to two times — to the next provider with the same model when there is one —
-instead of ending the turn. In the chat, a file's diff stays folded behind
-View / Open, so the conversation stays text.
+instead of ending the turn. When nudges run out and the reply is still an
+A/B/C menu, the option the model itself recommends is picked and it gets one
+more round. When the Reviewer names problems, the Editor gets one fix pass
+before the turn ends. A project without a git repo gets `git init` and a
+commit of the turn. Each turn's history line carries notes: the files changed
+and the review, so the next turn starts knowing what was done. In the chat, a
+file's diff stays folded behind View / Open, so the conversation stays text; a
+screenshot from `browser_screenshot` shows as an image.
 
 The Checks part of the editor prompt asks for the smallest relevant check and
 says not to add tests, test scripts, screenshots or click-throughs for a
-routine change unless the user or the project asks.
+routine change unless the user or the project asks. For web pages the agent
+uses `browser_read` and `browser_screenshot` instead of writing Chrome or
+puppeteer scripts, and scratch files go under `.shaurya/`.
 
 A small model catalog (`src-tauri/src/model_catalog.rs`) sets per model: the
 context window, the output limit, the compaction share, whether it can see

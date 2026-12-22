@@ -263,6 +263,43 @@ pub fn diff_for_review(root: &Path) -> Result<String> {
     Ok(clip(&text, 30_000))
 }
 
+/// Make a git repo for a project that has none and commit the whole turn.
+/// A `.gitignore` with the usual heavy folders is written when the project
+/// has none. Returns the short commit hash.
+pub fn init_and_commit(root: &Path, message: &str) -> Result<String> {
+    if !root.join(".git").exists() {
+        git(root, &["init", "-q", "-b", "main"])?;
+        let ignore = root.join(".gitignore");
+        if !ignore.exists() {
+            let _ = fs::write(
+                &ignore,
+                "node_modules/\nvendor/\ntarget/\ndist/\nbuild/\n.DS_Store\n.shaurya/\n*.log\n",
+            );
+        }
+    }
+    git(root, &["add", "-A"])?;
+    let (ok, _, stderr) = output(root, &["commit", "-q", "-m", message])?;
+    if !ok && !stderr.contains("nothing to commit") {
+        let (ok2, _, stderr2) = output(
+            root,
+            &[
+                "-c",
+                "user.name=Shaurya",
+                "-c",
+                "user.email=shaurya@localhost",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        )?;
+        if !ok2 && !stderr2.contains("nothing to commit") {
+            bail!("{}", if stderr2.is_empty() { stderr } else { stderr2 });
+        }
+    }
+    git(root, &["rev-parse", "--short", "HEAD"])
+}
+
 pub fn worktrees_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("worktrees")
 }

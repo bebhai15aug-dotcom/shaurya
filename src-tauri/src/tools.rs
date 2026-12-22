@@ -684,6 +684,38 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "browser_read",
+                "description": "Open a web page in headless Chrome (start the dev server first) and return the text a person sees after the scripts run. Use this to check a local page instead of writing Chrome scripts.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "http://localhost:8000/contact or any http(s) address." },
+                        "width": { "type": "number", "description": "Window width in pixels. Default 1280." },
+                        "height": { "type": "number", "description": "Window height in pixels. Default 900." }
+                    },
+                    "required": ["url"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "browser_screenshot",
+                "description": "Take a screenshot of a web page in headless Chrome and show it to the user in the chat. The PNG is saved under .shaurya/screenshots/ in the project.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "The page address." },
+                        "width": { "type": "number", "description": "Window width in pixels. Default 1280. Use 390 for a phone." },
+                        "height": { "type": "number", "description": "Window height in pixels. Default 900." }
+                    },
+                    "required": ["url"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "ask_user",
                 "description": "Ask the user a short question and wait for the answer in this same turn. Use it only when you are truly blocked by something only the user knows or must decide; otherwise pick a sensible option yourself and carry on. Give each question two to four short options when you can, and put the recommended one first with \"(Recommended)\" at the end of its label. The user may also type an answer or skip.",
                 "parameters": {
@@ -770,6 +802,8 @@ pub fn read_only_definitions() -> Vec<Value> {
                     | Some("write_todos")
                     | Some("end_turn")
                     | Some("exit_plan")
+                    | Some("browser_read")
+                    | Some("browser_screenshot")
             )
         })
         .collect()
@@ -797,6 +831,8 @@ pub async fn execute(
         "glob" => tool_glob(root, args),
         "list_directory" => tool_list_directory(root, args),
         "write_todos" => tool_todos(args),
+        "browser_read" => tool_browser_read(args).await,
+        "browser_screenshot" => tool_browser_screenshot(root, args).await,
         "read_tool_output" => tool_read_tool_output(outputs, args).await,
         "edit_file" | "write_file" | "run_terminal_command" if !allow_mutation => {
             ToolOutcome::error(format!(
@@ -1251,6 +1287,193 @@ async fn tool_read_tool_output(outputs: &ToolOutputs, args: &Value) -> ToolOutco
             "No stored output `{id}`. The shortened output shows its id, for example out_1a2b3c4d."
         )),
     }
+}
+
+fn chrome_binary() -> Option<PathBuf> {
+    [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|path| path.exists())
+}
+
+fn web_url(raw: &str) -> Result<String, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("This tool needs a `url`.".to_string());
+    }
+    let with_scheme = if text.contains("://") {
+        text.to_string()
+    } else {
+        format!("http://{text}")
+    };
+    if !(with_scheme.starts_with("http://") || with_scheme.starts_with("https://")) {
+        return Err("Only http and https pages can be opened.".to_string());
+    }
+    Ok(with_scheme)
+}
+
+fn chrome_args(width: u64, height: u64, profile: &Path) -> Vec<String> {
+    vec![
+        "--headless=new".to_string(),
+        "--disable-gpu".to_string(),
+        "--no-first-run".to_string(),
+        "--hide-scrollbars".to_string(),
+        format!("--user-data-dir={}", profile.display()),
+        format!("--window-size={width},{height}"),
+    ]
+}
+
+fn html_to_text(html: &str) -> String {
+    let title = regex::Regex::new(r"(?is)<title[^>]*>(.*?)</title>")
+        .ok()
+        .and_then(|regex| regex.captures(html))
+        .map(|captures| captures[1].trim().to_string())
+        .unwrap_or_default();
+    let mut body = html.to_string();
+    if let Ok(regex) = regex::Regex::new(
+        r"(?is)<script[^>]*>.*?</script>|<style[^>]*>.*?</style>|<noscript[^>]*>.*?</noscript>|<template[^>]*>.*?</template>",
+    ) {
+        body = regex.replace_all(&body, " ").into_owned();
+    }
+    if let Ok(regex) = regex::Regex::new(r"(?s)<[^>]*>") {
+        body = regex.replace_all(&body, " ").into_owned();
+    }
+    let text = body
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if title.is_empty() {
+        text
+    } else {
+        format!("Title: {title}\n{text}")
+    }
+}
+
+async fn tool_browser_read(args: &Value) -> ToolOutcome {
+    let Some(raw) = args.get("url").and_then(|value| value.as_str()) else {
+        return ToolOutcome::error("browser_read needs a `url`.");
+    };
+    let url = match web_url(raw) {
+        Ok(url) => url,
+        Err(error) => return ToolOutcome::error(error),
+    };
+    let Some(chrome) = chrome_binary() else {
+        return ToolOutcome::error("Chrome is not installed, so pages cannot be read.");
+    };
+    let width = args
+        .get("width")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(1280)
+        .clamp(320, 2400);
+    let height = args
+        .get("height")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(900)
+        .clamp(320, 4000);
+    let profile = std::env::temp_dir().join("shaurya-browser-profile");
+    let _ = fs::create_dir_all(&profile);
+    let output = tokio::time::timeout(
+        Duration::from_secs(45),
+        Command::new(&chrome)
+            .args(chrome_args(width, height, &profile))
+            .arg("--virtual-time-budget=6000")
+            .arg("--dump-dom")
+            .arg(&url)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+    let output = match output {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => return ToolOutcome::error(format!("Could not start Chrome: {error}")),
+        Err(_) => return ToolOutcome::error("Chrome took too long to load the page."),
+    };
+    let html = String::from_utf8_lossy(&output.stdout).to_string();
+    let text = html_to_text(&html);
+    if text.trim().is_empty() {
+        return ToolOutcome::error(format!("No readable text at {url}."));
+    }
+    let text: String = text.chars().take(6000).collect();
+    ToolOutcome::ok(format!("<page url=\"{url}\" width=\"{width}\" height=\"{height}\">\n{text}\n</page>"))
+}
+
+async fn tool_browser_screenshot(root: &Path, args: &Value) -> ToolOutcome {
+    let Some(raw) = args.get("url").and_then(|value| value.as_str()) else {
+        return ToolOutcome::error("browser_screenshot needs a `url`.");
+    };
+    let url = match web_url(raw) {
+        Ok(url) => url,
+        Err(error) => return ToolOutcome::error(error),
+    };
+    let Some(chrome) = chrome_binary() else {
+        return ToolOutcome::error("Chrome is not installed, so no screenshot can be taken.");
+    };
+    let width = args
+        .get("width")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(1280)
+        .clamp(320, 2400);
+    let height = args
+        .get("height")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(900)
+        .clamp(320, 4000);
+    let shot_dir = root.join(".shaurya").join("screenshots");
+    if let Err(error) = fs::create_dir_all(&shot_dir) {
+        return ToolOutcome::error(format!("Could not make the screenshot folder: {error}"));
+    }
+    let name = format!("shot-{}.png", chrono::Local::now().format("%H%M%S"));
+    let path = shot_dir.join(&name);
+    let _ = fs::remove_file(&path);
+    let profile = std::env::temp_dir().join("shaurya-browser-profile");
+    let _ = fs::create_dir_all(&profile);
+    let output = tokio::time::timeout(
+        Duration::from_secs(45),
+        Command::new(&chrome)
+            .args(chrome_args(width, height, &profile))
+            .arg(format!("--screenshot={}", path.display()))
+            .arg(&url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+    match output {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => return ToolOutcome::error(format!("Could not start Chrome: {error}")),
+        Err(_) => return ToolOutcome::error("Chrome took too long to take the screenshot."),
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return ToolOutcome::error(format!("Chrome made no screenshot of {url}."));
+    };
+    if bytes.is_empty() {
+        return ToolOutcome::error(format!("Chrome wrote an empty screenshot of {url}."));
+    }
+    let relative = format!(".shaurya/screenshots/{name}");
+    let note = format!(
+        "Screenshot saved to {relative} ({width}x{height}, {} bytes) and shown to the user in the chat.",
+        bytes.len()
+    );
+    ToolOutcome::ok_with_images(
+        note,
+        vec![ImagePart {
+            media_type: "image/png".to_string(),
+            data: STANDARD.encode(&bytes),
+            name: relative,
+        }],
+    )
 }
 
 fn tool_todos(args: &Value) -> ToolOutcome {
@@ -1973,6 +2196,22 @@ mod glob_and_fuzzy_tests {
         let any = glob_regex("**/*.css").expect("pattern");
         assert!(any.is_match("styles.css"));
         assert!(any.is_match("src/styles.css"));
+    }
+
+    #[test]
+    fn reads_page_text_from_html() {
+        let html = "<html><head><title>Contact us</title><style>.a{color:red}</style></head>\
+<body><h1>Hello</h1><script>var x=1;</script><p>World &amp; more</p></body></html>";
+        let text = html_to_text(html);
+        assert!(text.contains("Title: Contact us"));
+        assert!(text.contains("Hello"));
+        assert!(text.contains("World & more"));
+        assert!(!text.contains("color:red"));
+        assert!(!text.contains("var x"));
+        assert!(web_url("localhost:8000/contact")
+            .unwrap()
+            .starts_with("http://"));
+        assert!(web_url("  ").is_err());
     }
 
     #[test]

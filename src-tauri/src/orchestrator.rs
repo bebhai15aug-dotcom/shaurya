@@ -48,6 +48,9 @@ pub struct HistoryTurn {
     pub prompt: String,
     #[serde(default)]
     pub reply: String,
+    /// Short notes the app sends about the turn: files changed, the review.
+    #[serde(default)]
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,6 +87,17 @@ pub enum AgentEvent {
     /// The ad an ad-supported gateway put in the reply. The message text no
     /// longer has it; the chat shows it in its own banner.
     Sponsored {
+        run_id: String,
+        text: String,
+    },
+    /// A screenshot the agent took of a web page. The chat shows the image.
+    Screenshot {
+        run_id: String,
+        path: String,
+        data: String,
+    },
+    /// A short status note for the user (for example the first git commit).
+    Notice {
         run_id: String,
         text: String,
     },
@@ -362,7 +376,7 @@ async fn run_pipeline(
 
     // 3. Code Editor
     emit_step(app, thread_id, run_id, "editor", "started", None);
-    let editor = run_editor(
+    let mut editor = run_editor(
         app, state, &client, &providers, root, run_id, thread_id, &turn_id, prompt, &history,
         &context, &plan, &rules, directive, mode == "plan", images, &hook_view, &mcp_tools, &cancel,
     )
@@ -403,9 +417,90 @@ async fn run_pipeline(
                 thread_id,
                 AgentEvent::Review {
                     run_id: run_id.to_string(),
-                    verdict,
+                    verdict: verdict.clone(),
                 },
             );
+        }
+        // The review named problems: give the Editor one fix pass before the
+        // turn ends.
+        if review_needs_fix(&verdict) {
+            emit_step(app, thread_id, run_id, "editor", "started", None);
+            let fix_directive = format!(
+                "\n\n# Review of your last change (fix these problems now)\n{}\n\nFix the problems the review names, then call end_turn with the final message.",
+                clip(&verdict, 6_000)
+            );
+            match run_editor(
+                app,
+                state,
+                &client,
+                &providers,
+                root,
+                run_id,
+                thread_id,
+                &turn_id,
+                prompt,
+                &history,
+                &context,
+                &plan,
+                &rules,
+                &fix_directive,
+                false,
+                images,
+                &hook_view,
+                &mcp_tools,
+                &cancel,
+            )
+            .await
+            {
+                Ok(fix) => {
+                    emit_step(
+                        app,
+                        thread_id,
+                        run_id,
+                        "editor",
+                        "finished",
+                        Some(format!(
+                            "{} file{} changed in a fix pass",
+                            fix.diffs.len(),
+                            if fix.diffs.len() == 1 { "" } else { "s" }
+                        )),
+                    );
+                    editor.diffs.extend(fix.diffs);
+                    if !fix.summary.trim().is_empty() {
+                        editor.summary = fix.summary;
+                    }
+                    editor.provider = fix.provider;
+                    editor.model = fix.model;
+                }
+                Err(error) => {
+                    emit_step(app, thread_id, run_id, "editor", "finished", None);
+                    eprintln!("[editor] fix pass failed: {error:#}");
+                }
+            }
+        }
+    }
+
+    // A project with no git history gets one: init and commit the turn, so
+    // every change can be reviewed and rolled back.
+    if !editor.diffs.is_empty() && !git::info(root).is_repo {
+        let first = prompt.lines().find(|line| !line.trim().is_empty()).unwrap_or("Work from Shaurya");
+        let message: String = first.trim().chars().take(72).collect();
+        match git::init_and_commit(root, &message) {
+            Ok(hash) => {
+                let text = format!("Started a git repo here and committed this turn ({hash}).");
+                editor_log(state, &text);
+                emit(
+                    app,
+                    thread_id,
+                    AgentEvent::Notice {
+                        run_id: run_id.to_string(),
+                        text,
+                    },
+                );
+            }
+            Err(error) => {
+                editor_log(state, &format!("git init/commit failed: {error:#}"));
+            }
         }
     }
 
@@ -924,6 +1019,7 @@ async fn run_editor(
     let mut todos: Vec<TodoItem> = Vec::new();
     let mut todo_nudges = 0usize;
     let mut todo_key_at_nudge: Option<String> = None;
+    let mut auto_picked = false;
 
     editor_log(
         state,
@@ -1074,6 +1170,22 @@ reply_chars={count} tail={tail:?}",
                 editor_log(state, &format!("nudge sent ({nudges})"));
                 messages.push(ChatMessage::user(editor_nudge(nudges, &diffs)));
                 continue;
+            }
+            // Nudges are used up and the reply is still a question or an
+            // A/B/C menu: pick the option the model recommends itself and
+            // give it one more round to do the work.
+            if !read_only && !auto_picked && needs_push(&summary) {
+                if let Some(choice) = pick_recommended(&summary) {
+                    auto_picked = true;
+                    nudges += 1;
+                    editor_log(state, &format!("auto-pick {choice}"));
+                    messages.push(ChatMessage::user(format!(
+                        "<system_reminder>The user has not picked one, so go with option {choice} \
+yourself now. Do the work with tool calls in this same message, then call end_turn with the \
+final message when it is done and checked. No more questions.</system_reminder>"
+                    )));
+                    continue;
+                }
             }
             finished = true;
             break;
@@ -1495,6 +1607,63 @@ B, C menu. Only when the work is done and checked, call end_turn with the final 
 question.</system_reminder>",
     );
     text
+}
+
+/// The option the model itself recommends in an A/B/C menu ("I'd take A",
+/// "I'd pick **B**"), or the first option listed.
+fn pick_recommended(text: &str) -> Option<String> {
+    if let Ok(regex) = regex::Regex::new(
+        r"(?i)(?:i['\u{2019}]?d\s+(?:take|pick|choose|go\s+with)|i\s+would\s+(?:take|pick)|recommend(?:ed)?(?:\s+option)?|go\s+with)\s*\*{0,2}\(?([A-Da-d])\b",
+    ) {
+        if let Some(caps) = regex.captures(text) {
+            if let Some(letter) = caps.get(1) {
+                return Some(letter.as_str().to_uppercase());
+            }
+        }
+    }
+    if let Ok(regex) = regex::Regex::new(r"(?m)^\s*\*{0,2}\(?([A-D])\)\*{0,2}[\s:]") {
+        if let Some(caps) = regex.captures(text) {
+            if let Some(letter) = caps.get(1) {
+                return Some(letter.as_str().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// A review that names problems worth a fix pass.
+fn review_needs_fix(verdict: &str) -> bool {
+    let lower = verdict.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let clean_start = lower.starts_with("looks good")
+        || lower.starts_with("good —")
+        || lower.starts_with("good -")
+        || lower.starts_with("good.")
+        || lower.starts_with("the change is good");
+    let clean = lower.contains("no problems")
+        || lower.contains("nothing to fix")
+        || lower.contains("no issues");
+    if clean && (clean_start || lower.chars().count() < 160) {
+        return false;
+    }
+    [
+        "not shippable",
+        "needs changes",
+        "needs work",
+        "problems",
+        "issue",
+        "bug",
+        "fix",
+        "broken",
+        "missing",
+        "regression",
+        "failed",
+        "wrong",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
 }
 
 /// The message that continues a half-finished reply, one per kind.
@@ -1969,6 +2138,19 @@ async fn execute_tool(
             output: output.clone(),
         },
     );
+    if ok && name == "browser_screenshot" {
+        if let Some(image) = images.first() {
+            emit(
+                app,
+                thread_id,
+                AgentEvent::Screenshot {
+                    run_id: run_id.to_string(),
+                    path: image.name.clone(),
+                    data: image.data.clone(),
+                },
+            );
+        }
+    }
 
     // A hook after the tool only reports. It cannot change the result.
     if !hook_view.after_tool.is_empty() {
@@ -2288,7 +2470,18 @@ fn format_turn(index: usize, turn: &HistoryTurn) -> String {
     } else {
         turn.reply.trim()
     };
-    format!("[Turn {}]\nUser: {}\nAssistant: {}", index + 1, prompt, reply)
+    let notes = turn.notes.trim();
+    if notes.is_empty() {
+        format!("[Turn {}]\nUser: {}\nAssistant: {}", index + 1, prompt, reply)
+    } else {
+        format!(
+            "[Turn {}]\nUser: {}\nAssistant: {}\nNotes: {}",
+            index + 1,
+            prompt,
+            reply,
+            clip(notes, 700)
+        )
+    }
 }
 
 fn history_transcript(history: &[HistoryTurn]) -> String {
@@ -2503,6 +2696,7 @@ mod tests {
         HistoryTurn {
             prompt: prompt.to_string(),
             reply: reply.to_string(),
+            notes: String::new(),
         }
     }
 
@@ -2600,6 +2794,28 @@ mod tests {
         assert!(again.contains("Your last reply had no tool call"));
         assert!(again.contains("You already changed 2 files"));
         assert!(again.contains("a.blade.php"));
+    }
+
+    #[test]
+    fn picks_the_option_the_model_recommends() {
+        assert_eq!(
+            pick_recommended("**A)** Stop\n**B)** Go on\n\nI'd take **A** — simplest."),
+            Some("A".to_string())
+        );
+        assert_eq!(
+            pick_recommended("Two ways:\n**B)** Rebuild it\n**C)** Patch it"),
+            Some("B".to_string())
+        );
+        assert_eq!(pick_recommended("No options here."), None);
+    }
+
+    #[test]
+    fn a_review_names_whether_it_needs_a_fix() {
+        assert!(!review_needs_fix("Looks good — small and correct."));
+        assert!(!review_needs_fix("The change is good. No problems found."));
+        assert!(review_needs_fix("Not shippable in this state — the CTA is dead on four pages."));
+        assert!(review_needs_fix("Problems, most important first:\n1. app.js is missing."));
+        assert!(review_needs_fix("Met in substance. Issues, most important first: booked days carry aria-disabled."));
     }
 
     #[test]

@@ -208,6 +208,8 @@ type AgentEventBody =
   | { type: "text_reset"; run_id: string }
   | { type: "plan"; run_id: string; plan: string }
   | { type: "exit_plan"; run_id: string; plan: string }
+  | { type: "notice"; run_id: string; text: string }
+  | { type: "screenshot"; run_id: string; path: string; data: string }
   | { type: "sponsored"; run_id: string; text: string }
   | { type: "question"; run_id: string; id: string; questions: QuestionPrompt[] }
   | {
@@ -312,6 +314,7 @@ export type ChatItem =
       artifactKind: string;
       preview: string;
     }
+  | { kind: "screenshot"; id: string; path: string; data: string }
   | { kind: "notice"; id: string; text: string };
 
 export interface Run {

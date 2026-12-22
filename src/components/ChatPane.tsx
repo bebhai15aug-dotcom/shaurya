@@ -530,6 +530,19 @@ function ItemView({
           {item.text}
         </div>
       );
+    case "screenshot":
+      return (
+        <div className="overflow-hidden rounded-[10px] border border-line bg-panel">
+          <img
+            src={`data:image/png;base64,${item.data}`}
+            alt={item.path}
+            className="max-h-[360px] w-full bg-white object-contain"
+          />
+          <div className="truncate border-t border-line px-3 py-1 font-mono text-[10px] text-faint">
+            {item.path}
+          </div>
+        </div>
+      );
     case "sponsored":
       return (
         <div className="rounded-[10px] border border-line bg-panel px-3.5 py-2.5">

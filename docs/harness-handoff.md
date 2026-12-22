@@ -337,6 +337,41 @@ cap ran out mid-build. Fixes in 0.8.2:
   message; "a text-only reply stops the turn again".
 - `editor.log` stays the place to look; 45 tests pass.
 
+## 0.9.0 — round 2, items 1-6 (23 Dec)
+
+1. Sponsored filter knows every ad shape seen: `**Sponsored:**`, `**Sponsored
+   — …**`, `**Sponsored – …**`, `**Sponsored …**`, `**[Sponsored] …**`,
+   `Sponsored Suggestion …`, `Sponsored:`, `Sponsored —` (`SPONSOR_TAGS`,
+   `find_sponsor`); `sponsor_text` strips the label (bold or not) and keeps
+   the link/text.
+2. Browser tools: `browser_read { url, width, height }` runs headless Chrome
+   `--dump-dom` and returns `Title: …` + the visible text (scripts and styles
+   stripped); `browser_screenshot { url, width, height }` runs `--screenshot`
+   into `.shaurya/screenshots/shot-HHMMSS.png` and shows the PNG in the chat
+   (new `AgentEvent::Screenshot`, `screenshot` chat item). Both are in the
+   read-only tool list. Prompt: use them instead of Chrome/puppeteer scripts;
+   scratch files under `.shaurya/` and scripts deleted when done.
+3. `git::init_and_commit(root, message)`: when a turn changed files and the
+   project is not a repo, `git init -b main`, write a `.gitignore` if missing
+   (`node_modules/ vendor/ target/ dist/ build/ .DS_Store .shaurya/ *.log`),
+   add all and commit (falls back to a plain identity when none is set). A
+   `Notice` event tells the user ("Started a git repo here and committed this
+   turn (hash).").
+4. History notes: `HistoryTurn.notes` (serde default). The app fills it with
+   the turn's changed files (with +/- counts), the last review (400 chars)
+   and the last notice (200 chars); `format_turn` adds a `Notes:` line.
+5. Reviewer -> fix pass: `review_needs_fix(verdict)` (clean if it starts with
+   "looks good/good" or says "no problems"; otherwise a problem word like
+   "not shippable", "problems", "issue", "fix", "missing", "regression"…)
+   triggers one more Editor run whose directive is the review text. Its
+   diffs and summary are merged into the turn.
+6. Auto-pick: when the nudges (6) are used up and the reply is still a
+   question/menu, `pick_recommended` takes the letter after "I'd take/pick/…"
+   or the first `A) B) C)` line, and one last round says "go with option X
+   yourself now". Only once per turn.
+
+Version 0.9.0; 49 tests pass; tsc clean.
+
 ## Next steps
 
 1. In the app: run the CRM-style prompt with Free PI AI active. Expect all

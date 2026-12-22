@@ -5,6 +5,8 @@ import type { Run } from "../types";
 export interface HistoryTurn {
   prompt: string;
   reply: string;
+  /** Short notes for the next turn: files changed, the review. */
+  notes: string;
 }
 
 function recapText(run: Run): string | null {
@@ -41,6 +43,26 @@ function finalReply(run: Run): string {
   return files.length > 0 ? `${last}\n[Files changed: ${files.join(", ")}]` : last;
 }
 
+/// Files changed and the review of one turn, for the next turn's notes.
+function turnNotes(run: Run): string {
+  const lines: string[] = [];
+  const files = changedFiles(run);
+  if (files.length > 0) lines.push(`Changed: ${files.join(", ")}`);
+  const reviews = run.items.filter((item) => item.kind === "review");
+  const review = reviews[reviews.length - 1];
+  if (review && review.kind === "review") {
+    const text = review.text.replace(/\s+/g, " ").trim();
+    if (text) lines.push(`Review: ${text.length > 400 ? `${text.slice(0, 400)}…` : text}`);
+  }
+  const notices = run.items.filter((item) => item.kind === "notice");
+  const notice = notices[notices.length - 1];
+  if (notice && notice.kind === "notice") {
+    const text = notice.text.replace(/\s+/g, " ").trim();
+    if (text) lines.push(`Note: ${text.length > 200 ? `${text.slice(0, 200)}…` : text}`);
+  }
+  return lines.join("\n");
+}
+
 /// Every finished turn in the tab, oldest first. A manual /compact run becomes
 /// one summary turn so the model still sees what was decided before it.
 export function buildHistory(runs: Run[]): HistoryTurn[] {
@@ -49,13 +71,13 @@ export function buildHistory(runs: Run[]): HistoryTurn[] {
     if (run.running) continue;
     const recap = recapText(run);
     if (recap !== null) {
-      out.push({ prompt: "Summary of earlier turns", reply: recap });
+      out.push({ prompt: "Summary of earlier turns", reply: recap, notes: "" });
       continue;
     }
     const prompt = run.prompt.trim();
     const reply = finalReply(run);
     if (!prompt && !reply) continue;
-    out.push({ prompt: prompt || "(empty message)", reply });
+    out.push({ prompt: prompt || "(empty message)", reply, notes: turnNotes(run) });
   }
   return out;
 }

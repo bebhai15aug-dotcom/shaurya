@@ -556,6 +556,27 @@ export default function App() {
           );
           return;
 
+        case "notice":
+          setTabs((previous) =>
+            updateRun(previous, threadId, event.run_id, "", "", (run) => ({
+              ...run,
+              items: [...run.items, { kind: "notice", id: makeId("notice"), text: event.text }],
+            })),
+          );
+          return;
+
+        case "screenshot":
+          setTabs((previous) =>
+            updateRun(previous, threadId, event.run_id, "", "", (run) => ({
+              ...run,
+              items: [
+                ...run.items,
+                { kind: "screenshot", id: makeId("shot"), path: event.path, data: event.data },
+              ],
+            })),
+          );
+          return;
+
         case "exit_plan":
           setTabs((previous) =>
             updateRun(previous, threadId, event.run_id, "", "", (run) => ({
