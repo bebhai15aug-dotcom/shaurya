@@ -30,10 +30,9 @@ const SMALL_PROJECT_FILES: usize = 40;
 const MAX_STREAM_RECOVERIES: usize = 3;
 /// How many times open to-dos pull the Editor back to work in one turn.
 const MAX_TODO_NUDGES: usize = 3;
-/// The share of the model's context window (in percent) that the Editor
-/// conversation may use before older steps are compacted into notes. One
-/// token is about three characters.
-const COMPACT_SHARE: usize = 80;
+/// Batching guidance, added for the models where it helps (DeepSeek flash).
+const BATCHING_GUIDANCE: &str = "# Work in batches\n\nMake every tool call that does not need another call's result in the same response.\n- Search: send every search_code and glob you can think of together.\n- Read: read every file that looks relevant in one read_files call.\n- Edit: make all the edits you already know in one response.\n- Check: run the check in the same response as your last edits, as one command.";
+
 /// The reminder sent when the Editor stops without a tool call.
 const NUDGE_PROMPT: &str = "<system_reminder>You stopped without calling a tool. To finish, call \
 end_turn with your final message. If any of the request is still undone — or you asked the user \
@@ -872,7 +871,15 @@ async fn run_editor(
             tools.push(binding.definition.clone());
         }
     }
-    let mut system = EDITOR_PROMPT.to_string();
+    let mut system = if crate::model_catalog::policy_for(&providers[0].model).batching {
+        EDITOR_PROMPT.replacen(
+            "# How to work",
+            &format!("{BATCHING_GUIDANCE}\n\n# How to work"),
+            1,
+        )
+    } else {
+        EDITOR_PROMPT.to_string()
+    };
     if let Some(rules) = rules {
         system.push_str(&format!(
             "\n\n# Project rules (from {})\nThese rules come from the project. They override general habits, but not safety.\n{}",
@@ -930,7 +937,7 @@ async fn run_editor(
 
         // Keep this turn inside the model's context window: older steps
         // become short notes, and the newest steps stay word for word.
-        let budget = context_chars(&model);
+        let budget = crate::model_catalog::compaction_chars(&model);
         if messages_chars(&messages) > budget {
             compact_messages(client, providers, &mut messages, cancel).await;
         }
@@ -1059,25 +1066,19 @@ async fn run_editor(
             .map(|text| !text.trim().is_empty())
             .unwrap_or(false);
         let mut ended = false;
-        for call in calls {
+        let mut index = 0usize;
+        while index < calls.len() {
+            let call = &calls[index];
             if call.function.name == "write_todos" {
-                if let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) {
-                    let parsed = parse_todos(&args);
-                    if !parsed.is_empty() {
-                        todos = parsed;
-                    }
+                let args = llm_client::parse_arguments(&call.function.arguments);
+                let parsed = parse_todos(&args);
+                if !parsed.is_empty() {
+                    todos = parsed;
                 }
             }
             if call.function.name == "end_turn" || call.function.name == "exit_plan" {
                 let exit = call.function.name == "exit_plan";
-                let args: Value = serde_json::from_str(&call.function.arguments)
-                    .unwrap_or_else(|_| {
-                        if exit {
-                            json!({ "plan": call.function.arguments })
-                        } else {
-                            json!({ "message": call.function.arguments })
-                        }
-                    });
+                let args = llm_client::parse_arguments(&call.function.arguments);
                 let text = end_call_text(&args);
                 if !text.is_empty() && !had_text {
                     emit(
@@ -1121,6 +1122,45 @@ async fn run_editor(
                     },
                 ));
                 ended = true;
+                index += 1;
+                continue;
+            }
+            // Read-only tools run in parallel, up to eight at a time, and
+            // their results stay in call order. A hook keeps them sequential.
+            if is_read_only_tool(&call.function.name)
+                && hook_view.before_tool.is_empty()
+                && hook_view.after_tool.is_empty()
+            {
+                let mut end = index;
+                while end < calls.len()
+                    && end - index < MAX_CONCURRENT_READS
+                    && is_read_only_tool(&calls[end].function.name)
+                {
+                    end += 1;
+                }
+                let batch = &calls[index..end];
+                let results = futures_util::future::join_all(batch.iter().map(|one| {
+                    execute_tool(
+                        app,
+                        state,
+                        root,
+                        run_id,
+                        thread_id,
+                        turn_id,
+                        !read_only,
+                        hook_view,
+                        mcp_tools,
+                        client,
+                        providers,
+                        one,
+                        cancel,
+                    )
+                }))
+                .await;
+                for (one, (output, diff, images)) in batch.iter().zip(results) {
+                    push_tool_result(&mut messages, &mut diffs, &model, one, output, diff, images);
+                }
+                index = end;
                 continue;
             }
             let (output, diff, images) = execute_tool(
@@ -1135,35 +1175,12 @@ async fn run_editor(
                 mcp_tools,
                 client,
                 providers,
-                &call,
+                call,
                 cancel,
             )
             .await;
-            if let Some(diff) = diff {
-                diffs.push(diff);
-            }
-            if images.is_empty() {
-                messages.push(ChatMessage::tool_result(
-                    &call.id,
-                    &call.function.name,
-                    output,
-                ));
-            } else if llm_client::model_takes_images(&model) {
-                messages.push(ChatMessage::tool_result_with_images(
-                    &call.id,
-                    &call.function.name,
-                    output,
-                    images,
-                ));
-            } else {
-                messages.push(ChatMessage::tool_result(
-                    &call.id,
-                    &call.function.name,
-                    format!(
-                        "{output}\n(Images were read, but this model cannot look at images.)"
-                    ),
-                ));
-            }
+            push_tool_result(&mut messages, &mut diffs, &model, call, output, diff, images);
+            index += 1;
         }
         if ended {
             finished = true;
@@ -1181,6 +1198,57 @@ async fn run_editor(
         provider,
         model,
     })
+}
+
+/// Read-only tools that can run at the same time in one response.
+const MAX_CONCURRENT_READS: usize = 8;
+
+fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_files"
+            | "read_file"
+            | "search_code"
+            | "glob"
+            | "list_directory"
+            | "read_tool_output"
+    )
+}
+
+/// Add one tool result to the conversation, with the images it read when the
+/// model can see them.
+fn push_tool_result(
+    messages: &mut Vec<ChatMessage>,
+    diffs: &mut Vec<DiffInfo>,
+    model: &str,
+    call: &ToolCall,
+    output: String,
+    diff: Option<DiffInfo>,
+    images: Vec<ImagePart>,
+) {
+    if let Some(diff) = diff {
+        diffs.push(diff);
+    }
+    if images.is_empty() {
+        messages.push(ChatMessage::tool_result(
+            &call.id,
+            &call.function.name,
+            output,
+        ));
+    } else if llm_client::model_takes_images(model) {
+        messages.push(ChatMessage::tool_result_with_images(
+            &call.id,
+            &call.function.name,
+            output,
+            images,
+        ));
+    } else {
+        messages.push(ChatMessage::tool_result(
+            &call.id,
+            &call.function.name,
+            format!("{output}\n(Images were read, but this model cannot look at images.)"),
+        ));
+    }
 }
 
 /// One to-do item the Editor recorded with `write_todos`.
@@ -1294,7 +1362,7 @@ plainly what you need. If an item is no longer needed, update the list with writ
 /// The text of an `end_turn` or `exit_plan` call: the `message` or the
 /// `plan` argument, whichever the model used.
 fn end_call_text(args: &Value) -> String {
-    ["plan", "message"]
+    ["plan", "message", "__raw"]
         .iter()
         .find_map(|key| args.get(*key).and_then(|value| value.as_str()))
         .unwrap_or("")
@@ -1434,28 +1502,6 @@ fn messages_chars(messages: &[ChatMessage]) -> usize {
                 + 160
         })
         .sum()
-}
-
-/// An approximate context window in characters for a model. One token is
-/// about three characters of code and chat.
-fn context_chars(model: &str) -> usize {
-    let lower = model.to_lowercase();
-    let tokens: usize = if lower.contains("gemini") {
-        1_000_000
-    } else if lower.contains("claude")
-        || lower.contains("gpt-4.1")
-        || lower.contains("gpt-5")
-        || lower.contains("gpt-6")
-    {
-        200_000
-    } else if lower.contains("deepseek") || lower.contains("kimi") || lower.contains("glm") {
-        128_000
-    } else if lower.contains("llama") || lower.contains("mixtral") || lower.contains("qwen") {
-        64_000
-    } else {
-        64_000
-    };
-    tokens * 3 * COMPACT_SHARE / 100
 }
 
 fn transcript_for_summary(messages: &[ChatMessage]) -> String {
@@ -1601,8 +1647,7 @@ async fn execute_tool(
     call: &ToolCall,
     cancel: &Arc<AtomicBool>,
 ) -> (String, Option<DiffInfo>, Vec<ImagePart>) {
-    let args: Value = serde_json::from_str(&call.function.arguments)
-        .unwrap_or_else(|_| json!({ "__raw": call.function.arguments }));
+    let args = llm_client::parse_arguments(&call.function.arguments);
     let name = call.function.name.clone();
 
     emit(
@@ -1971,8 +2016,7 @@ async fn run_subagent(
             break;
         }
         for call in calls {
-            let args: Value = serde_json::from_str(&call.function.arguments)
-                .unwrap_or_else(|_| json!({ "__raw": call.function.arguments }));
+            let args = llm_client::parse_arguments(&call.function.arguments);
             emit(
                 app,
                 thread_id,
@@ -2477,6 +2521,7 @@ mod tests {
         assert_eq!(end_call_text(&json!({ "plan": "1. Change X" })), "1. Change X");
         assert_eq!(end_call_text(&json!({})), "");
         assert_eq!(end_call_text(&json!("plain text")), "");
+        assert_eq!(end_call_text(&json!({ "__raw": " plain " })), "plain");
     }
 
     #[test]

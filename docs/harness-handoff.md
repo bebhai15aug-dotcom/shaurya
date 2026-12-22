@@ -281,6 +281,29 @@ yet (`node tools/release/build.mjs` again, then copy to `/Applications`).
   model to put the recommended option first with that tag.
 - Planner no longer sees `exit_plan`; version 0.7.1; 41 tests pass.
 
+## 0.8.0 — Phase 4 of next-plan: model catalog, parallel reads, arg repair (22 Dec ~18:00)
+
+- New `src-tauri/src/model_catalog.rs`: `policy_for(model)` (context window,
+  output limit, compaction share, vision, reasoning, reasoning_effort,
+  batching) for DeepSeek, Claude, Gemini, OpenAI reasoning (o-series /
+  gpt-5+ / codex), gpt-4.x, Grok, Kimi, GLM, Qwen, Llama/Mistral, with a
+  default; `compaction_chars(model)` replaces `orchestrator::context_chars`
+  and `COMPACT_SHARE`. `max_output_tokens`, `sends_temperature`,
+  `model_takes_images` and `sends_reasoning_effort` all read the catalog.
+- Batching guidance moved out of `editor.txt` into `BATCHING_GUIDANCE` and is
+  added only when the policy says so (DeepSeek flash).
+- Read-only tools in one response (`read_files`, `read_file`, `search_code`,
+  `glob`, `list_directory`, `read_tool_output`) run in parallel, up to
+  `MAX_CONCURRENT_READS = 8`, with results kept in call order; hooks keep the
+  run sequential. `push_tool_result` holds the shared result handling.
+- `llm_client::parse_arguments` + `repair_json`: broken tool arguments are
+  repaired (control chars escaped, open string closed, trailing commas and
+  dangling `"key":` dropped, brackets balanced) before falling back to
+  `{"__raw": …}`. Used in `execute_tool`, `end_turn`/`exit_plan`,
+  `write_todos` tracking and the subagent loop. `end_call_text` also reads
+  `__raw`.
+- Version 0.8.0; 44 tests pass.
+
 ## Next steps
 
 1. In the app: run the CRM-style prompt with Free PI AI active. Expect all

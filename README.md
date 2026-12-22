@@ -427,6 +427,15 @@ The Checks part of the editor prompt asks for the smallest relevant check and
 says not to add tests, test scripts, screenshots or click-throughs for a
 routine change unless the user or the project asks.
 
+A small model catalog (`src-tauri/src/model_catalog.rs`) sets per model: the
+context window, the output limit, the compaction share, whether it can see
+images, whether it is a reasoning model (no temperature, thinking replayed),
+whether it takes `reasoning_effort`, and whether the batching guidance is
+added (DeepSeek flash). Read-only tool calls in one response run up to 8 at a
+time and their results stay in call order. Tool-call arguments cut off
+mid-stream are repaired (open string closed, trailing commas and dangling keys
+dropped, brackets balanced) before falling back to `__raw`.
+
 Settings → General has a Reasoning effort choice (Auto, Low, Medium, High). It
 is sent to OpenAI reasoning models (o-series, GPT-5 and later) and OpenRouter.
 Anthropic requests mark the system prompt, the last tool and the newest

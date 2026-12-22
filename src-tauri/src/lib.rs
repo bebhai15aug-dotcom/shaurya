@@ -8,6 +8,7 @@ pub mod hooks;
 pub mod license;
 pub mod llm_client;
 pub mod mcp;
+pub mod model_catalog;
 pub mod orchestrator;
 pub mod projects;
 pub mod pty;

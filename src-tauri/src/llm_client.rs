@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::config::Settings;
+use crate::model_catalog;
 
 pub const CANCELLED: &str = "Run cancelled.";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -1236,72 +1237,26 @@ fn wants_reasoning_replay(provider: &Provider) -> bool {
 
 /// Reasoning-only models do not take `temperature` on every provider.
 fn sends_temperature(model: &str) -> bool {
-    let lower = model.to_lowercase();
-    !(lower.contains("reasoner") || lower.contains("thinking"))
+    !model_catalog::policy_for(model).reasoning
 }
 
 /// `reasoning_effort` is an OpenAI reasoning-model setting (o-series, gpt-5+)
 /// and OpenRouter passes it on. Other providers can reject it, so it is only
-/// sent where it is known.
+/// sent where the model catalog says it is known.
 fn sends_reasoning_effort(provider: &Provider) -> bool {
-    if provider.base_url.contains("openrouter.ai") {
-        return true;
-    }
-    let tail = provider
-        .model
-        .rsplit('/')
-        .next()
-        .unwrap_or(&provider.model)
-        .to_lowercase();
-    tail.starts_with("o1")
-        || tail.starts_with("o3")
-        || tail.starts_with("o4")
-        || tail.contains("gpt-5")
-        || tail.contains("gpt-6")
-        || tail.contains("codex")
+    provider.base_url.contains("openrouter.ai")
+        || model_catalog::policy_for(&provider.model).reasoning_effort
 }
 
 /// Models that can look at images (attached files and images read from the
 /// project).
 pub fn model_takes_images(model: &str) -> bool {
-    let lower = model.to_lowercase();
-    [
-        "gpt-4o",
-        "gpt-4.1",
-        "gpt-4.5",
-        "gpt-5",
-        "gpt-6",
-        "claude",
-        "gemini",
-        "vision",
-        "-vl",
-        "vl-",
-        "omni",
-        "pixtral",
-        "llava",
-        "grok-2",
-        "grok-3",
-        "grok-4",
-        "kimi-vl",
-        "qwen-vl",
-    ]
-    .iter()
-    .any(|name| lower.contains(name))
+    model_catalog::policy_for(model).vision
 }
 
-/// The output limit for a model. 8192 is safe on every provider; models
-/// that clearly take more get more.
+/// The output limit for a model, from the model catalog.
 fn max_output_tokens(model: &str) -> u64 {
-    let lower = model.to_lowercase();
-    if lower.contains("claude") {
-        16384
-    } else if lower.contains("gemini") {
-        16384
-    } else if lower.contains("gpt-4.1") || lower.contains("gpt-5") || lower.contains("gpt-6") {
-        16384
-    } else {
-        8192
-    }
+    model_catalog::policy_for(model).max_output_tokens
 }
 
 /// OpenAI reasoning models take `max_completion_tokens` instead of `max_tokens`.
@@ -1667,6 +1622,168 @@ fn next_provider_label(providers: &[Provider], from: &str, attempt: u32) -> Stri
         return from.to_string();
     }
     providers[attempt as usize % providers.len()].label.clone()
+}
+
+/// Parse the arguments of a tool call. A stream cut in the middle of the
+/// arguments (some gateways do that) leaves broken JSON: when the plain parse
+/// fails, close the open string and brackets, then try again. Anything else
+/// becomes `{"__raw": …}`.
+pub fn parse_arguments(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return json!({});
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return value;
+    }
+    if let Some(fixed) = repair_json(trimmed) {
+        if let Ok(value) = serde_json::from_str::<Value>(&fixed) {
+            return value;
+        }
+    }
+    json!({ "__raw": raw })
+}
+
+fn repair_json(text: &str) -> Option<String> {
+    // 1) escape raw control characters inside strings and close an open string
+    let mut escaped = String::with_capacity(text.len() + 8);
+    let mut in_string = false;
+    let mut escape = false;
+    for ch in text.chars() {
+        if in_string {
+            if escape {
+                escaped.push(ch);
+                escape = false;
+                continue;
+            }
+            match ch {
+                '\\' => {
+                    escaped.push(ch);
+                    escape = true;
+                }
+                '"' => {
+                    escaped.push(ch);
+                    in_string = false;
+                }
+                '\n' => escaped.push_str("\\n"),
+                '\r' => escaped.push_str("\\r"),
+                '\t' => escaped.push_str("\\t"),
+                c if (c as u32) < 0x20 => escaped.push_str(&format!("\\u{:04x}", c as u32)),
+                c => escaped.push(c),
+            }
+        } else {
+            match ch {
+                '"' => {
+                    in_string = true;
+                    escaped.push(ch);
+                }
+                '\n' | '\r' | '\t' => escaped.push(' '),
+                c => escaped.push(c),
+            }
+        }
+    }
+    let mut fixed = escaped.trim_end().to_string();
+    if in_string {
+        fixed.push('"');
+    }
+    // 2) drop a trailing comma and a dangling `"key":` pair
+    loop {
+        let trimmed = fixed.trim_end().to_string();
+        if trimmed.ends_with(',') {
+            fixed = trimmed[..trimmed.len() - 1].trim_end().to_string();
+            continue;
+        }
+        if trimmed.ends_with(':') {
+            match trimmed[..trimmed.len() - 1].rfind(',') {
+                Some(index) => {
+                    fixed = trimmed[..index].trim_end().to_string();
+                    continue;
+                }
+                None => {
+                    if let Some(open) = trimmed.find('{') {
+                        fixed = trimmed[..=open].to_string();
+                    }
+                    break;
+                }
+            }
+        }
+        break;
+    }
+    // 2b) drop a comma right before a closing bracket (`[1, 2,]`)
+    let mut cleaned = String::with_capacity(fixed.len());
+    let mut in_string = false;
+    let mut escape = false;
+    let chars: Vec<char> = fixed.chars().collect();
+    let mut position = 0usize;
+    while position < chars.len() {
+        let ch = chars[position];
+        if in_string {
+            cleaned.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            position += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            cleaned.push(ch);
+            position += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut next = position + 1;
+            while next < chars.len() && chars[next].is_whitespace() {
+                next += 1;
+            }
+            if next < chars.len() && (chars[next] == '}' || chars[next] == ']') {
+                position += 1;
+                continue;
+            }
+        }
+        cleaned.push(ch);
+        position += 1;
+    }
+    let mut fixed = cleaned;
+    // 3) balance the open brackets
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escape = false;
+    for ch in fixed.chars() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' | '[' => stack.push(ch),
+            '}' => {
+                if stack.last() == Some(&'{') {
+                    stack.pop();
+                }
+            }
+            ']' => {
+                if stack.last() == Some(&'[') {
+                    stack.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    while let Some(open) = stack.pop() {
+        fixed.push(if open == '{' { '}' } else { ']' });
+    }
+    Some(fixed)
 }
 
 /// The text of the ad a gateway put at the end of a reply, without its
@@ -2262,6 +2379,27 @@ mod tests {
         assert_eq!(rotated_providers(&list, 3)[0].label, "Free PI AI");
         assert_eq!(next_provider_label(&list, "Free PI AI", 1), "SandBase AI");
         assert_eq!(next_provider_label(&list[..1], "Free PI AI", 1), "Free PI AI");
+    }
+
+    #[test]
+    fn repairs_truncated_tool_arguments() {
+        let ok = parse_arguments("{\"path\":\"a.js\",\"content\":\"hi\"}");
+        assert_eq!(ok["content"], "hi");
+        // Cut in the middle of the content string, with a raw newline inside.
+        let cut = parse_arguments("{\"path\": \"app.js\", \"content\": \"const a = 1;\nconst b");
+        assert_eq!(cut["path"], "app.js");
+        assert_eq!(cut["content"], "const a = 1;\nconst b");
+        // Trailing comma.
+        let comma = parse_arguments("{\"a\": 1,}");
+        assert_eq!(comma["a"], 1);
+        // Dangling key.
+        let dangling = parse_arguments("{\"a\": 1, \"b\":");
+        assert_eq!(dangling["a"], 1);
+        // Not JSON at all.
+        let raw = parse_arguments("just text");
+        assert_eq!(raw["__raw"], "just text");
+        let empty = parse_arguments("  ");
+        assert!(empty.as_object().map(|object| object.is_empty()).unwrap_or(false));
     }
 
     #[test]
