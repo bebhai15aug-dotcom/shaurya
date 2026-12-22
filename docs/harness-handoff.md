@@ -304,6 +304,21 @@ yet (`node tools/release/build.mjs` again, then copy to `/Applications`).
   `__raw`.
 - Version 0.8.0; 44 tests pass.
 
+## 0.8.1 — gap 1 from the photo booth report (23 Dec)
+
+- `editor.log` in the app data folder (`%m-%d %H:%M:%S` lines): editor start
+  (model, read_only, prompt size), stop (nudges, todo_nudges, needs_push,
+  reply size, last 200 chars), nudge sent, todo nudge, recovery / give-up,
+  end_turn / exit_plan (text size, had_text, summary size, argument keys),
+  bare end_turn nudge, editor done (diffs, nudges, summary size). Trimmed at
+  1 MB. Use it to see why a turn like run 38 stopped with an A/B/C menu.
+- A bare `end_turn` (no message and no text before it) no longer ends the
+  turn: it is treated as a stop, the tool result says the message is needed,
+  and the nudge runs again (up to 3 nudges).
+- `end_call_text` also reads `final_message`, `finalMessage`, `summary`,
+  `text`, `reply`, `content` (then `__raw`).
+- Version 0.8.1; 44 tests pass.
+
 ## Next steps
 
 1. In the app: run the CRM-style prompt with Free PI AI active. Expect all

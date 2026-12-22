@@ -928,6 +928,15 @@ async fn run_editor(
     let mut todo_nudges = 0usize;
     let mut todo_key_at_nudge: Option<String> = None;
 
+    editor_log(
+        state,
+        &format!(
+            "editor start: model={} read_only={read_only} prompt_chars={}",
+            providers[0].model,
+            prompt.chars().count()
+        ),
+    );
+
     for step in 0..MAX_EDITOR_STEPS {
         if cancel.load(Ordering::SeqCst) {
             bail!(llm_client::CANCELLED);
@@ -988,8 +997,10 @@ async fn run_editor(
         if let Some(kind) = completion.recovery.clone() {
             recoveries += 1;
             eprintln!("[editor] recovery {kind} #{recoveries}");
+            editor_log(state, &format!("recovery {kind} #{recoveries}"));
             if recoveries > MAX_STREAM_RECOVERIES {
                 let message = recovery_give_up(&kind).to_string();
+                editor_log(state, &format!("recovery gave up: {kind}"));
                 emit(
                     app,
                     thread_id,
@@ -1028,11 +1039,21 @@ async fn run_editor(
 
         let calls = completion.message.tool_calls.clone().unwrap_or_default();
         if calls.is_empty() {
+            let count = summary.chars().count();
+            let tail: String = summary.chars().skip(count.saturating_sub(200)).collect();
             eprintln!(
                 "[editor] stop: nudges={} needs_push={} reply_chars={}",
                 nudges,
                 needs_push(&summary),
-                summary.chars().count()
+                count
+            );
+            editor_log(
+                state,
+                &format!(
+                    "stop: nudges={nudges} todo_nudges={todo_nudges} needs_push={} \
+reply_chars={count} tail={tail:?}",
+                    needs_push(&summary)
+                ),
             );
             // Open to-dos keep the Editor working: a finished item plus
             // unfinished ones is a turn that stopped too early.
@@ -1042,6 +1063,7 @@ async fn run_editor(
                 todo_nudges += 1;
                 todo_key_at_nudge = Some(todos_key(&todos));
                 eprintln!("[editor] todo nudge sent ({todo_nudges})");
+                editor_log(state, &format!("todo nudge sent ({todo_nudges})"));
                 messages.push(ChatMessage::user(todo_nudge_message(&todos)));
                 continue;
             }
@@ -1052,6 +1074,7 @@ async fn run_editor(
             if !read_only && nudges < 3 && needs_push(&summary) {
                 nudges += 1;
                 eprintln!("[editor] nudge sent");
+                editor_log(state, &format!("nudge sent ({nudges})"));
                 messages.push(ChatMessage::user(NUDGE_PROMPT));
                 continue;
             }
@@ -1094,6 +1117,38 @@ async fn run_editor(
                 // In plan mode the turn ends with a plan for approval. The
                 // model may call exit_plan or end_turn; both show the plan.
                 let plan_mode = read_only || exit;
+                editor_log(
+                    state,
+                    &format!(
+                        "{}: text_chars={} had_text={had_text} summary_chars={} keys={:?}",
+                        call.function.name,
+                        text.chars().count(),
+                        summary.chars().count(),
+                        args.as_object()
+                            .map(|map| map.keys().cloned().collect::<Vec<_>>())
+                            .unwrap_or_default()
+                    ),
+                );
+                // A bare end_turn (no message, and no text before it) is not
+                // a final answer: count it as a stop so the nudge still runs.
+                if !plan_mode
+                    && text.trim().is_empty()
+                    && !had_text
+                    && nudges < 3
+                    && needs_push(&summary)
+                {
+                    nudges += 1;
+                    editor_log(state, &format!("bare end_turn: nudge sent ({nudges})"));
+                    messages.push(ChatMessage::tool_result(
+                        &call.id,
+                        &call.function.name,
+                        "end_turn needs the final message in `message`. Nothing was said yet."
+                            .to_string(),
+                    ));
+                    messages.push(ChatMessage::user(NUDGE_PROMPT));
+                    index += 1;
+                    continue;
+                }
                 if plan_mode {
                     let plan = if text.trim().is_empty() {
                         summary.clone()
@@ -1191,6 +1246,14 @@ async fn run_editor(
     if !finished && summary.trim().is_empty() {
         summary = "Stopped at the step limit. Some work may still be missing.".to_string();
     }
+    editor_log(
+        state,
+        &format!(
+            "editor done: diffs={} nudges={nudges} todo_nudges={todo_nudges} summary_chars={}",
+            diffs.len(),
+            summary.chars().count()
+        ),
+    );
 
     Ok(EditorResult {
         summary,
@@ -1360,14 +1423,44 @@ plainly what you need. If an item is no longer needed, update the list with writ
 }
 
 /// The text of an `end_turn` or `exit_plan` call: the `message` or the
-/// `plan` argument, whichever the model used.
+/// `plan` argument, or another name a model may use for it.
 fn end_call_text(args: &Value) -> String {
-    ["plan", "message", "__raw"]
-        .iter()
-        .find_map(|key| args.get(*key).and_then(|value| value.as_str()))
-        .unwrap_or("")
-        .trim()
-        .to_string()
+    [
+        "plan",
+        "message",
+        "final_message",
+        "finalMessage",
+        "summary",
+        "text",
+        "reply",
+        "content",
+        "__raw",
+    ]
+    .iter()
+    .find_map(|key| args.get(*key).and_then(|value| value.as_str()))
+    .unwrap_or("")
+    .trim()
+    .to_string()
+}
+
+/// Append one line to `<app data>/editor.log` so the Editor steps of a session
+/// can be checked after the fact. The file is trimmed when it passes 1 MB.
+fn editor_log(state: &AppState, line: &str) {
+    let path = state.config_dir.join("editor.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 1_000_000 {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let stamp = chrono::Local::now().format("%m-%d %H:%M:%S");
+        let _ = writeln!(file, "[{stamp}] {line}");
+    }
 }
 
 /// The message that continues a half-finished reply, one per kind.
@@ -2522,6 +2615,7 @@ mod tests {
         assert_eq!(end_call_text(&json!({})), "");
         assert_eq!(end_call_text(&json!("plain text")), "");
         assert_eq!(end_call_text(&json!({ "__raw": " plain " })), "plain");
+        assert_eq!(end_call_text(&json!({ "final_message": "Done." })), "Done.");
     }
 
     #[test]
