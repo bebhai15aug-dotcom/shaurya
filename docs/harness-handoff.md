@@ -372,6 +372,31 @@ cap ran out mid-build. Fixes in 0.8.2:
 
 Version 0.9.0; 49 tests pass; tsc clean.
 
+## 0.9.1 — the A/B/C menu loop after 0.9.0 (23 Dec)
+
+The 0.9.0 prompt rule ("Never end a reply with a menu of options") was not
+enough: in the photo booth chat right after the install, the model still
+stopped on a menu 6 times in a row, and the generic nudge only got another
+menu back. What changed:
+
+- `asks_user_to_choose(text)`: true when the reply ends with a question
+  ("Which one?") or lists two or more options on their own lines (`A) …`,
+  `**B)** …`).
+- When that is true, the menu was already streamed to the chat, so the
+  Editor emits `text_reset` before the nudge: the text block is cleared and
+  the chat shows only the work that follows (the last text item is what
+  history keeps).
+- The nudge names the option: `editor_nudge(nudges, diffs, choice)` —
+  "the menu is hidden from the chat now … go with option A yourself, do the
+  work with tool calls in THIS SAME message … do not write another menu".
+  The choice is `pick_recommended` (the model's own "I'd take A", else the
+  first option). The auto-pick path also emits `text_reset`.
+- `editor.log`: `nudge sent (N) menu=true choice=A`.
+- Prompt: one line under `# Reply` — if you are about to write "Which one?"
+  or A) B) C), pick one, say what you chose and call the tools instead.
+
+Version 0.9.1; 50 tests pass; tsc clean.
+
 ## Next steps
 
 1. In the app: run the CRM-style prompt with Free PI AI active. Expect all

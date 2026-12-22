@@ -1166,9 +1166,29 @@ reply_chars={count} tail={tail:?}",
             // going (or to call end_turn with the final message).
             if !read_only && nudges < MAX_NUDGES && needs_push(&summary) {
                 nudges += 1;
+                let menu = asks_user_to_choose(&summary);
+                let choice = if menu { pick_recommended(&summary) } else { None };
+                if menu {
+                    // The question or A/B/C menu was streamed to the chat
+                    // already. Take it back, so the turn reads as work being
+                    // done, not as the agent waiting for the user to pick.
+                    emit(
+                        app,
+                        thread_id,
+                        AgentEvent::TextReset {
+                            run_id: run_id.to_string(),
+                        },
+                    );
+                }
                 eprintln!("[editor] nudge sent");
-                editor_log(state, &format!("nudge sent ({nudges})"));
-                messages.push(ChatMessage::user(editor_nudge(nudges, &diffs)));
+                editor_log(
+                    state,
+                    &format!(
+                        "nudge sent ({nudges}) menu={menu} choice={}",
+                        choice.as_deref().unwrap_or("-")
+                    ),
+                );
+                messages.push(ChatMessage::user(editor_nudge(nudges, &diffs, choice.as_deref())));
                 continue;
             }
             // Nudges are used up and the reply is still a question or an
@@ -1179,6 +1199,15 @@ reply_chars={count} tail={tail:?}",
                     auto_picked = true;
                     nudges += 1;
                     editor_log(state, &format!("auto-pick {choice}"));
+                    if asks_user_to_choose(&summary) {
+                        emit(
+                            app,
+                            thread_id,
+                            AgentEvent::TextReset {
+                                run_id: run_id.to_string(),
+                            },
+                        );
+                    }
                     messages.push(ChatMessage::user(format!(
                         "<system_reminder>The user has not picked one, so go with option {choice} \
 yourself now. Do the work with tool calls in this same message, then call end_turn with the \
@@ -1254,7 +1283,7 @@ final message when it is done and checked. No more questions.</system_reminder>"
                         "end_turn needs the final message in `message`. Nothing was said yet."
                             .to_string(),
                     ));
-                    messages.push(ChatMessage::user(editor_nudge(nudges, &diffs)));
+                    messages.push(ChatMessage::user(editor_nudge(nudges, &diffs, None)));
                     index += 1;
                     continue;
                 }
@@ -1573,9 +1602,11 @@ fn editor_log(state: &AppState, line: &str) {
 }
 
 /// The reminder when the Editor stops without a tool call. A reply that
-/// already changed files but stopped mid-build says so, and after a text-only
-/// answer to a nudge it says the tool calls must be in this message.
-fn editor_nudge(nudges_sent: usize, diffs: &[DiffInfo]) -> String {
+/// already changed files but stopped mid-build says so, after a text-only
+/// answer to a nudge it says the tool calls must be in this message, and when
+/// the reply was an A/B/C menu or a question for the user it says the menu is
+/// hidden and names the option to go with.
+fn editor_nudge(nudges_sent: usize, diffs: &[DiffInfo], choice: Option<&str>) -> String {
     let mut text = String::from("<system_reminder>You stopped without calling a tool. ");
     if !diffs.is_empty() {
         let mut files: Vec<&str> = Vec::new();
@@ -1599,14 +1630,45 @@ fn editor_nudge(nudges_sent: usize, diffs: &[DiffInfo]) -> String {
             "Your last reply had no tool call. The tool calls must be in THIS message. ",
         );
     }
+    if let Some(choice) = choice {
+        text.push_str(&format!(
+            "Your last reply ended by asking the user to pick from an A/B/C menu, and the menu \
+is hidden from the chat now. The user will not answer it: go with option {choice} yourself, \
+do the work with tool calls in THIS SAME message, and say in one line what you chose. Do not \
+write another menu. "
+        ));
+    } else {
+        text.push_str(
+            "If the request is not finished, or you asked the user to pick something you can \
+decide yourself, pick the obvious default, say what you chose in one line, and put the tool \
+calls in THIS SAME message — a text-only reply stops the turn again. ",
+        );
+    }
     text.push_str(
-        "If the request is not finished, or you asked the user to pick something you can decide \
-yourself, pick the obvious default, say what you chose in one line, and put the tool calls in \
-THIS SAME message — a text-only reply stops the turn again. Do not end with a question or an A, \
-B, C menu. Only when the work is done and checked, call end_turn with the final message and no \
-question.</system_reminder>",
+        "Do not end with a question or an A, B, C menu. Only when the work is done and checked, \
+call end_turn with the final message and no question.</system_reminder>",
     );
     text
+}
+
+/// The reply asks the user to choose: it ends with an A/B/C menu (two or more
+/// options each on its own line) or with a question ("Which one?").
+fn asks_user_to_choose(text: &str) -> bool {
+    let trimmed = text.trim_end().trim_end_matches(['*', '_', '"', '”']);
+    if trimmed.ends_with('?') {
+        return true;
+    }
+    let mut letters: Vec<char> = Vec::new();
+    if let Ok(regex) = regex::Regex::new(r"(?m)^\s*\*{0,2}\(?([A-D])\)\*{0,2}[\s:]") {
+        for caps in regex.captures_iter(text) {
+            if let Some(letter) = caps.get(1).and_then(|m| m.as_str().chars().next()) {
+                if !letters.contains(&letter) {
+                    letters.push(letter);
+                }
+            }
+        }
+    }
+    letters.len() >= 2
 }
 
 /// The option the model itself recommends in an A/B/C menu ("I'd take A",
@@ -2787,13 +2849,26 @@ mod tests {
             before: String::new(),
             after: String::new(),
         };
-        let first = editor_nudge(1, &[]);
+        let first = editor_nudge(1, &[], None);
         assert!(first.contains("THIS SAME message"));
         assert!(!first.contains("Your last reply had no tool call"));
-        let again = editor_nudge(2, &[diff("a.blade.php"), diff("b.blade.php")]);
+        let again = editor_nudge(2, &[diff("a.blade.php"), diff("b.blade.php")], None);
         assert!(again.contains("Your last reply had no tool call"));
         assert!(again.contains("You already changed 2 files"));
         assert!(again.contains("a.blade.php"));
+    }
+
+    #[test]
+    fn a_menu_nudge_names_the_option_and_hides_the_menu() {
+        let menu = "**A)** Reskin only\n**B)** Reskin plus a new home page\n\nWhich one?";
+        assert!(asks_user_to_choose(menu));
+        assert!(!asks_user_to_choose("Built it and ran the tests. All green."));
+        assert!(!asks_user_to_choose("A single option: A) the default."));
+        assert!(asks_user_to_choose("Should I wire the contact form to a service?"));
+        let nudge = editor_nudge(1, &[], pick_recommended(menu).as_deref());
+        assert!(nudge.contains("hidden from the chat"));
+        assert!(nudge.contains("go with option A yourself"));
+        assert!(!nudge.contains("pick the obvious default"));
     }
 
     #[test]

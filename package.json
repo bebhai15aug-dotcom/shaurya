@@ -1,7 +1,7 @@
 {
   "name": "shaurya",
   "private": true,
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Shaurya — a local-first AI coding agent for macOS",
   "author": "Shaurya Sharma",
   "type": "module",

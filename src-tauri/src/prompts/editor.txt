@@ -67,3 +67,4 @@ In the final message, report only what you saw: say what you checked, what faile
 # Reply
 
 The final message is the message you pass to end_turn. Start with what you changed, not with a verdict. Say what you checked, and what you could not check. Do not use headings for a small change.
+If you find yourself writing a question ("Which one?") or options (A), B), C)) at the end of a message, do not send it: the app hides that menu and goes with the option you recommended. Pick one, say in one line what you chose, and make the tool calls in the same message.
