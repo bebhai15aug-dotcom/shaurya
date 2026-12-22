@@ -1,6 +1,6 @@
 [package]
 name = "shaurya"
-version = "0.7.0"
+version = "0.7.1"
 description = "Shaurya — a local-first AI coding agent for macOS"
 authors = ["Shaurya Sharma"]
 edition = "2021"

@@ -207,6 +207,7 @@ type AgentEventBody =
   | { type: "reasoning"; run_id: string; delta: string }
   | { type: "text_reset"; run_id: string }
   | { type: "plan"; run_id: string; plan: string }
+  | { type: "exit_plan"; run_id: string; plan: string }
   | { type: "sponsored"; run_id: string; text: string }
   | { type: "question"; run_id: string; id: string; questions: QuestionPrompt[] }
   | {
@@ -280,6 +281,7 @@ export type ChatItem =
       detail?: string | null;
     }
   | { kind: "plan"; id: string; plan: string }
+  | { kind: "exit_plan"; id: string; plan: string; approved?: boolean }
   | { kind: "sponsored"; id: string; text: string }
   | {
       kind: "question";

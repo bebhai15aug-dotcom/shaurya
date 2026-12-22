@@ -262,6 +262,25 @@ yet (`node tools/release/build.mjs` again, then copy to `/Applications`).
   (`todo_should_nudge`).
 - README and version 0.7.0; 40 tests pass.
 
+## 0.7.1 — Phase 3 of next-plan: plan approve to build (22 Dec ~17:30)
+
+- New `exit_plan` tool (read-only tools list) with `plan` markdown argument.
+  In plan mode the Editor request says: "You are in plan mode: read only… call
+  exit_plan with the full plan in markdown. Do not call end_turn; only
+  exit_plan shows the plan for the user's approval."
+- `run_editor` treats `exit_plan` (and `end_turn` while read_only) as the end
+  of a plan turn: the text comes from `end_call_text` (`plan` or `message`),
+  and `AgentEvent::ExitPlan { run_id, plan }` is emitted.
+- Frontend: new `exit_plan` chat item shown as a "Plan for approval" card with
+  an **Approve & build** button. `approvePlan` switches plan mode off for the
+  tab, marks the card approved, and starts the same prompt again with
+  `mode: ""` (queued if the tab is still running). `sendPrompt` takes an
+  optional `{ mode }` override for this.
+- Question card: an option whose label ends with "(Recommended)" shows a
+  Recommended tag (the marker is hidden); `ask_user` description now asks the
+  model to put the recommended option first with that tag.
+- Planner no longer sees `exit_plan`; version 0.7.1; 41 tests pass.
+
 ## Next steps
 
 1. In the app: run the CRM-style prompt with Free PI AI active. Expect all

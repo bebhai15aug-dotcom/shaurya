@@ -365,6 +365,13 @@ The Rust backend keeps the agent logic and prompts compiled:
 
 Parallel sessions each run their own pipeline with their own root folder.
 
+The Editor has a read-only **plan mode** (the Plan toggle): it reads and plans,
+then calls `exit_plan` with the plan in markdown. The chat shows the plan with
+an **Approve & build** button; approving switches the tab back to build mode
+and starts the same request again. A question from the Editor uses `ask_user`:
+the card offers the options (a "(Recommended)" option is tagged), a free-text
+box and Skip, and the answer goes back in the same turn.
+
 ### Tools
 
 | Tool | Purpose |

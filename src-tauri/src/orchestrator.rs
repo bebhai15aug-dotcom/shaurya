@@ -91,6 +91,13 @@ pub enum AgentEvent {
         run_id: String,
         text: String,
     },
+    /// Plan mode finished with a plan. The chat shows it with an Approve
+    /// button; approving switches the tab to build and starts the same
+    /// request again.
+    ExitPlan {
+        run_id: String,
+        plan: String,
+    },
     /// The Editor is waiting for the user's answer. The answer comes back as
     /// the tool result, and the turn keeps going.
     Question {
@@ -766,7 +773,7 @@ async fn run_planner(
         .filter(|definition| {
             !matches!(
                 definition["function"]["name"].as_str(),
-                Some("write_todos") | Some("end_turn")
+                Some("write_todos") | Some("end_turn") | Some("exit_plan")
             )
         })
         .collect();
@@ -888,7 +895,7 @@ async fn run_editor(
         request.push_str(&format!("\n\n# Git status\n{git_text}"));
     }
     request.push_str(if read_only {
-        "\n\nStart now. Read what you need. Do not change files; produce the plan and say when it is ready."
+        "\n\nStart now. You are in plan mode: read only, do not change files. When the plan is complete, call exit_plan with the full plan in markdown. Do not call end_turn; only exit_plan shows the plan for the user's approval."
     } else {
         "\n\nStart now. Use your tools and do the work."
     });
@@ -1061,30 +1068,57 @@ async fn run_editor(
                     }
                 }
             }
-            if call.function.name == "end_turn" {
+            if call.function.name == "end_turn" || call.function.name == "exit_plan" {
+                let exit = call.function.name == "exit_plan";
                 let args: Value = serde_json::from_str(&call.function.arguments)
-                    .unwrap_or_else(|_| json!({ "message": call.function.arguments }));
-                let message = args
-                    .get("message")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if !message.is_empty() && !had_text {
+                    .unwrap_or_else(|_| {
+                        if exit {
+                            json!({ "plan": call.function.arguments })
+                        } else {
+                            json!({ "message": call.function.arguments })
+                        }
+                    });
+                let text = end_call_text(&args);
+                if !text.is_empty() && !had_text {
                     emit(
                         app,
                         thread_id,
                         AgentEvent::TextDelta {
                             run_id: run_id.to_string(),
-                            delta: message.clone(),
+                            delta: text.clone(),
                         },
                     );
-                    summary = message;
+                    summary = text.clone();
+                }
+                // In plan mode the turn ends with a plan for approval. The
+                // model may call exit_plan or end_turn; both show the plan.
+                let plan_mode = read_only || exit;
+                if plan_mode {
+                    let plan = if text.trim().is_empty() {
+                        summary.clone()
+                    } else {
+                        text
+                    };
+                    if !plan.trim().is_empty() {
+                        emit(
+                            app,
+                            thread_id,
+                            AgentEvent::ExitPlan {
+                                run_id: run_id.to_string(),
+                                plan,
+                            },
+                        );
+                    }
                 }
                 messages.push(ChatMessage::tool_result(
                     &call.id,
-                    "end_turn",
-                    "The turn is finished.".to_string(),
+                    &call.function.name,
+                    if plan_mode {
+                        "The plan is shown to the user for approval. When they approve, the build starts."
+                            .to_string()
+                    } else {
+                        "The turn is finished.".to_string()
+                    },
                 ));
                 ended = true;
                 continue;
@@ -1255,6 +1289,17 @@ plainly what you need. If an item is no longer needed, update the list with writ
         listed.join(", "),
         more
     )
+}
+
+/// The text of an `end_turn` or `exit_plan` call: the `message` or the
+/// `plan` argument, whichever the model used.
+fn end_call_text(args: &Value) -> String {
+    ["plan", "message"]
+        .iter()
+        .find_map(|key| args.get(*key).and_then(|value| value.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
 /// The message that continues a half-finished reply, one per kind.
@@ -2424,6 +2469,14 @@ mod tests {
         assert!(!todo_should_nudge(&finished, 0, None));
         let none_done = parse_todos(&json!({ "todos": [{ "task": "a", "status": "pending" }] }));
         assert!(!todo_should_nudge(&none_done, 0, None));
+    }
+
+    #[test]
+    fn end_call_takes_the_message_or_the_plan() {
+        assert_eq!(end_call_text(&json!({ "message": " Done. " })), "Done.");
+        assert_eq!(end_call_text(&json!({ "plan": "1. Change X" })), "1. Change X");
+        assert_eq!(end_call_text(&json!({})), "");
+        assert_eq!(end_call_text(&json!("plain text")), "");
     }
 
     #[test]

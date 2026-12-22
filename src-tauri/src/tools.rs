@@ -685,7 +685,7 @@ pub fn definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "ask_user",
-                "description": "Ask the user a short question and wait for the answer in this same turn. Use it only when you are truly blocked by something only the user knows or must decide; otherwise pick a sensible option yourself and carry on. Give each question two to four short options when you can; the user may also type an answer or skip.",
+                "description": "Ask the user a short question and wait for the answer in this same turn. Use it only when you are truly blocked by something only the user knows or must decide; otherwise pick a sensible option yourself and carry on. Give each question two to four short options when you can, and put the recommended one first with \"(Recommended)\" at the end of its label. The user may also type an answer or skip.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -704,6 +704,20 @@ pub fn definitions() -> Vec<Value> {
                         }
                     },
                     "required": ["questions"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "exit_plan",
+                "description": "Plan mode only: finish planning and show the plan to the user for approval. When they approve, the app switches to build mode and starts the work with the same request. Pass the full plan in markdown.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "plan": { "type": "string", "description": "The complete plan in markdown: what you will change, file by file, and the check at the end." }
+                    },
+                    "required": ["plan"]
                 }
             }
         }),
@@ -755,6 +769,7 @@ pub fn read_only_definitions() -> Vec<Value> {
                     | Some("read_tool_output")
                     | Some("write_todos")
                     | Some("end_turn")
+                    | Some("exit_plan")
             )
         })
         .collect()

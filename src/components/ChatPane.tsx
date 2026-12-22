@@ -67,6 +67,7 @@ interface ChatPaneProps {
     item: Extract<ChatItem, { kind: "question" }>,
     answers: string[][],
   ) => void;
+  onApprovePlan: (runId: string, itemId: string) => void;
   onSend: (prompt: string) => Promise<void>;
   onQueue: (prompt: string) => void;
   onSendNow: (prompt: string) => void;
@@ -320,18 +321,27 @@ function QuestionCard({
                   <div className="mt-1.5 flex flex-wrap gap-1.5">
                     {(question.options ?? []).map((option) => {
                       const active = (picked[index] ?? []).includes(option);
+                      const recommended = option.toLowerCase().includes("(recommended)");
+                      const label = recommended
+                        ? option.replace(/\s*\(recommended\)\s*/i, "").trim() || option
+                        : option;
                       return (
                         <button
                           key={option}
                           type="button"
                           onClick={() => toggle(index, option, Boolean(question.multi_select))}
-                          className={`focus-ring rounded-lg border px-2.5 py-1 text-[12px] transition ${
+                          className={`focus-ring flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] transition ${
                             active
                               ? "border-accent/40 bg-accent/10 text-ink"
                               : "border-line text-muted hover:border-lineStrong hover:text-ink"
                           }`}
                         >
-                          {option}
+                          {label}
+                          {recommended && (
+                            <span className="rounded-full bg-accent/15 px-1.5 text-[10px] font-medium text-accentSoft">
+                              Recommended
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -380,6 +390,7 @@ function ItemView({
   onOpenDiff,
   onOpenArtifact,
   onAnswerQuestion,
+  onApprovePlan,
 }: {
   item: ChatItem;
   runId: string;
@@ -390,6 +401,7 @@ function ItemView({
     item: Extract<ChatItem, { kind: "question" }>,
     answers: string[][],
   ) => void;
+  onApprovePlan: (runId: string, itemId: string) => void;
 }) {
   switch (item.kind) {
     case "step":
@@ -423,6 +435,33 @@ function ItemView({
           </div>
           <div className="selectable text-[12px] leading-relaxed text-muted">
             <Markdown text={item.plan} />
+          </div>
+        </div>
+      );
+    case "exit_plan":
+      return (
+        <div className="rounded-[10px] border border-accent/25 bg-accent/[0.04] px-3.5 py-3">
+          <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-faint">
+            <ListChecks className="h-3 w-3 text-accent/70" />
+            Plan for approval
+          </div>
+          <div className="selectable text-[12px] leading-relaxed text-muted">
+            <Markdown text={item.plan} />
+          </div>
+          <div className="mt-3 flex items-center gap-2">
+            {item.approved ? (
+              <span className="rounded-lg border border-accent/30 bg-accent/10 px-2.5 py-1 text-[12px] font-medium text-accentSoft">
+                Approved — starting the build
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onApprovePlan(runId, item.id)}
+                className="focus-ring rounded-lg bg-accent px-2.5 py-1 text-[12px] font-medium text-white transition hover:bg-accentHover"
+              >
+                Approve &amp; build
+              </button>
+            )}
           </div>
         </div>
       );
@@ -523,6 +562,7 @@ function RunView({
   onOpenDiff,
   onOpenArtifact,
   onAnswerQuestion,
+  onApprovePlan,
 }: {
   run: Run;
   onUndo: (run: Run) => void;
@@ -533,6 +573,7 @@ function RunView({
     item: Extract<ChatItem, { kind: "question" }>,
     answers: string[][],
   ) => void;
+  onApprovePlan: (runId: string, itemId: string) => void;
 }) {
   return (
     <div className="fade-up mb-8 space-y-2">
@@ -550,6 +591,7 @@ function RunView({
           onOpenDiff={onOpenDiff}
           onOpenArtifact={onOpenArtifact}
           onAnswerQuestion={onAnswerQuestion}
+          onApprovePlan={onApprovePlan}
         />
       ))}
 
@@ -667,6 +709,7 @@ export function ChatPane({
   onOpenDiff,
   onOpenArtifact,
   onAnswerQuestion,
+  onApprovePlan,
   onSend,
   onQueue,
   onSendNow,
@@ -1278,6 +1321,7 @@ export function ChatPane({
               onOpenDiff={onOpenDiff}
               onOpenArtifact={onOpenArtifact}
               onAnswerQuestion={onAnswerQuestion}
+              onApprovePlan={onApprovePlan}
             />
           ))}
           <div className="h-1" />

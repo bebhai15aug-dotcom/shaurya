@@ -556,6 +556,18 @@ export default function App() {
           );
           return;
 
+        case "exit_plan":
+          setTabs((previous) =>
+            updateRun(previous, threadId, event.run_id, "", "", (run) => ({
+              ...run,
+              items: [
+                ...run.items,
+                { kind: "exit_plan", id: makeId("exitplan"), plan: event.plan },
+              ],
+            })),
+          );
+          return;
+
         case "tool_call":
           setTabs((previous) =>
             updateRun(previous, threadId, event.run_id, "", "", (run) => ({
@@ -1522,7 +1534,7 @@ export default function App() {
   }, []);
 
   const sendPrompt = useCallback(
-    async (raw: string) => {
+    async (raw: string, options?: { mode?: string }) => {
       const tab = tabsRef.current.find((item) => item.id === activeTabIdRef.current);
       if (!tab) throw new Error("Open a project folder first.");
       if (!hasKey) throw new Error("Add a model in Settings.");
@@ -1632,7 +1644,8 @@ export default function App() {
         return;
       }
 
-      const mode = slash?.command.mode ?? (planModes[tab.id] ? "plan" : "");
+      const mode =
+        options?.mode ?? slash?.command.mode ?? (planModes[tab.id] ? "plan" : "");
       const body = slash
         ? slash.rest
           ? `${slash.command.prompt}\n\nExtra detail: ${slash.rest}`
@@ -1749,6 +1762,45 @@ export default function App() {
     }));
     setQueuePaused((previous) => ({ ...previous, [id]: false }));
   }, []);
+
+  /// Approve a plan from plan mode: switch the tab to build and start the
+  /// same request again as a normal turn.
+  const approvePlan = useCallback(
+    (runId: string, itemId: string) => {
+      const tab = tabsRef.current.find((item) => item.id === activeTabIdRef.current);
+      if (!tab) return;
+      const run = tab.runs.find((entry) => entry.id === runId);
+      if (!run) return;
+      setPlanModes((previous) => ({ ...previous, [tab.id]: false }));
+      setTabs((previous) =>
+        previous.map((entry) =>
+          entry.id !== tab.id
+            ? entry
+            : {
+                ...entry,
+                runs: entry.runs.map((one) =>
+                  one.id !== runId
+                    ? one
+                    : {
+                        ...one,
+                        items: one.items.map((item) =>
+                          item.kind === "exit_plan" && item.id === itemId
+                            ? { ...item, approved: true }
+                            : item,
+                        ),
+                      },
+                ),
+              },
+        ),
+      );
+      if (tab.runningId) {
+        queueMessage(run.prompt);
+      } else {
+        void sendPrompt(run.prompt, { mode: "" }).catch((error) => setToast(String(error)));
+      }
+    },
+    [queueMessage, sendPrompt],
+  );
 
   const removeQueued = useCallback((itemId: string) => {
     const id = activeTabIdRef.current;
@@ -2217,6 +2269,7 @@ export default function App() {
                   onAnswerQuestion={(runId, item, answers) =>
                     void answerQuestion(runId, item, answers)
                   }
+                  onApprovePlan={approvePlan}
                   onSend={sendPrompt}
                   onQueue={queueMessage}
                   onSendNow={sendNow}
