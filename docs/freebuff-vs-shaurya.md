@@ -31,7 +31,7 @@ flaky model path.
 | Compaction | At **80 %** of window; structured summary (Objective / Requirements / Decisions / Work State / Next Move / Relevant Files / Important Context / Latest Exchange); DeepSeek-flash policy has its own cache timings | At **60 %** of window; plain "earlier steps" notes |
 | Follow-up nudge | If `write_todos` has open items and the model suggests follow-ups, nudge up to 3: "your to-do list still has N unfinished items… continue now" | TODO list is advisory |
 | Prompts | Simple English **ASD-STE100**; `REMAINING_STEPS` placeholder in the prompt; `BATCHING_GUIDANCE` only for DeepSeek flash; `TURN_ENDING_NOTE` for a few models | Simple English; step note only in the last 15 steps; batching always |
-| Quality check | `TASK_CHECK` sample rate 10 %, timeout 5 min, up to 3 feedback passes, model calls `report_task_check` yes/no/undecided | Diff Reviewer runs on every diff turn (a full model call each time) |
+| Quality check | `TASK_CHECK`: 10 % sample of turns; a separate judge call asks the model to call `report_task_check` (yes / no / undecided + up to 3 short feedback items for engineers). It measures, it does not fix. | Diff Reviewer runs on every diff turn (a full model call each time) |
 | Turn review | `TURN_REVIEW_PROMPT` gives the user buttons + a verdict (ready / needs_changes / not_promising) after the turn | Reviewer text shown in a card |
 | Models | Catalog with ~90 model IDs (Claude 4.6–5.x, GPT-5.5–6.x, Gemini 3.x–4, Grok, Kimi, Qwen, DeepSeek v4.1 flash, GLM…), per-provider options, `data_collection: deny` | User-managed OpenAI-compatible / Anthropic providers; settings list |
 | Elevation | `request_elevation` shows the exact command; runs only after approval. No `sudo` in the shell | No privilege layer; Full Disk Access is a manual Mac setting |
@@ -76,6 +76,58 @@ flaky model path.
 - `spawn_subagent` inside the loop, `create_artifact`, `ask_user` card,
   Sponsored-ad banner, retries that rotate to the next same-model provider
   (Freebuff runs on its own hosted models, so it has no ad gateway to dodge).
+
+## Second pass — more details found
+
+- **Knowledge files**: `AGENTS.md`, `CLAUDE.md` (case-insensitive) and any
+  `*.knowledge.md`. They are fenced with their path under `Project
+  instructions:` ("Follow them for the rest of the session"). Shaurya reads
+  `SHAURYA.md`, `AGENTS.md`, `CLAUDE.md`, `.knowledge.md` (not every
+  `*.knowledge.md`) and clips each to 12 000 chars.
+- **System info block** (in the search prompt): OS, shell, whether Chrome is
+  installed, the user's shell config files, and the 20 most recently read
+  files from the OS atime. Shaurya puts the file tree and git status in the
+  Editor prompt instead; Buffy (`base3`) gets only the date and the knowledge
+  files in its system prompt and explores with tools.
+- **Tool-call text fallback**: models that write tool calls as text are
+  parsed from `<codebuff_tool_call>{ "cb_tool_name": …, …}</codebuff_tool_call>`
+  blocks (a streaming parser that holds partial tags). Shaurya does the same
+  for DeepSeek DSML.
+- **Tools that do not force the next step**: `think_deeply`, `set_output`,
+  `set_messages`, `add_message`, `update_subgoal`, `create_plan`,
+  `render_ui`, `suggest_followups`, `suggest_prompts`, `task_completed`,
+  `report_project_profile`.
+- **Subagent prompt**: a subagent is told the orchestrator is its only reader,
+  other subagents may edit other files, to change only its files, not to
+  commit/push/install/serve unless told, to verify and end with a plain
+  report. Shaurya's subagent is read-only and reports the same way.
+- **Agent templates**: `base`, `base_free`, `base_max`, `base_experimental`,
+  `claude4_gemini_thinking`, `superagent`, `ask`, `planner`, `dry_run`,
+  `thinker`, `file_picker`, `file_explorer`, `researcher`, `reviewer`,
+  `agent_builder` — the product picks a template for the job; Buffy is the
+  coding one.
+- **Search prompt budget**: up to 500 000 tokens with a file-tree budget of
+  up to 190 000 tokens for the search agent.
+- **Prompt caching**: compaction policy carries cache timings
+  (`cacheExpiryMs` 1 h default / 15 min for DeepSeek flash,
+  `cacheExpiryMinTokens` 140 000 / 40 000); hosted requests send
+  `data_collection: "deny"`; Anthropic runs through Bedrock with
+  `only: ["amazon-bedrock"]`.
+- **Tool call repair**: `TOOL_CALL_REPAIR_EVENT` exists (malformed tool calls
+  are repaired), and a response over 100 tool calls gets the
+  `TOOL_CALL_LIMIT_MESSAGE` and the run continues with the calls that ran.
+- **Parallel reads**: `read_files`, `code_search`, `glob`, `list_directory`
+  run up to 8 at once (`MAX_CONCURRENT_READS = 8`); everything else is
+  sequential. Shaurya runs every tool call one after another.
+
+## What this reverse engineering cannot show
+
+The bundle is the agent runtime only. Not in it: the Electron UI (question
+card, plan approval buttons, turn review UI), the hosted server (model catalog,
+credits/billing, session server, sponsored tasks), the fetched model catalog,
+telemetry, and the real-world behaviour of their hosted models. So the
+comparison covers the harness logic — prompts, limits, tools, recovery,
+compaction — and not the product shell.
 
 ## What has the biggest payoff for Shaurya next
 
