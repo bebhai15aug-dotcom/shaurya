@@ -231,6 +231,22 @@ yet (`node tools/release/build.mjs` again, then copy to `/Applications`).
 - Version bumped to 0.6.0 (`package.json`, `Cargo.toml`, `Cargo.lock`,
   `tauri.conf.json`); 35 tests pass; `tsc` clean.
 
+## 0.6.1 — Phase 1 of next-plan (22 Dec ~16:30)
+
+- Half-finished replies get a recovery message instead of ending the turn
+  (`llm_client::stream_recovery` classifies `stream_interrupted`,
+  `output_limit`, `reasoning_only`; `Completion.recovery`; `run_editor` sends
+  `recovery_message` and gives up after `MAX_STREAM_RECOVERIES = 3` with
+  `recovery_give_up`). Freebuff-style texts. The canned/empty retry + provider
+  rotation stays for replies with no reasoning at all.
+- Step budget 160 → 400, subagent 30 → 100. The editor request now carries
+  "Steps left this turn: N" refreshed every step (`set_steps_left`), replacing
+  the late reminder.
+- `prompts/editor.txt`: Checks section now says to run the smallest check and
+  not to add tests, test scripts, screenshots or click-throughs for a routine
+  change unless asked; the step-budget line points at the request line.
+- README updated; version 0.6.1; 38 tests pass.
+
 ## Next steps
 
 1. In the app: run the CRM-style prompt with Free PI AI active. Expect all

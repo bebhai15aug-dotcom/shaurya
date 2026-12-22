@@ -212,6 +212,40 @@ pub struct Completion {
     /// The ad an ad-supported gateway (Free PI AI) put at the end of the
     /// reply. It is removed from the message text and shown in its own banner.
     pub sponsored: Option<String>,
+    /// Set when the reply ended with no text and no tool call but can be
+    /// continued with a recovery message (see `stream_recovery`).
+    pub recovery: Option<String>,
+}
+
+/// A reply that ended with no text and no tool call, but with a reason to ask
+/// the model to continue instead of failing the turn.
+pub const RECOVERY_STREAM_INTERRUPTED: &str = "stream_interrupted";
+pub const RECOVERY_OUTPUT_LIMIT: &str = "output_limit";
+pub const RECOVERY_REASONING_ONLY: &str = "reasoning_only";
+
+/// Classify a reply that produced nothing usable. A stream that ended without
+/// its completion signal, hit the output limit while still reasoning, or
+/// produced reasoning only is continued with a tailored message, the way
+/// Freebuff does.
+pub fn stream_recovery(
+    done: bool,
+    finish: Option<&str>,
+    has_reasoning: bool,
+    yielded: bool,
+) -> Option<&'static str> {
+    if yielded {
+        return None;
+    }
+    if !done {
+        return Some(RECOVERY_STREAM_INTERRUPTED);
+    }
+    if finish == Some("length") || finish == Some("max_tokens") {
+        return Some(RECOVERY_OUTPUT_LIMIT);
+    }
+    if has_reasoning {
+        return Some(RECOVERY_REASONING_ONLY);
+    }
+    None
 }
 
 pub enum StreamSignal {
@@ -320,6 +354,10 @@ impl LlmClient {
             };
 
             match result {
+                // A half-finished reply (reasoning only, cut off at the
+                // output limit, or a stream without its end signal) goes back
+                // to the caller, which continues with a recovery message.
+                Ok(completion) if completion.recovery.is_some() => return Ok(completion),
                 Ok(completion) if attempt < 3 && no_real_reply(&completion) => {
                     let next = next_provider_label(providers, &completion.provider, attempt);
                     on_signal(StreamSignal::ProviderSwitch {
@@ -370,6 +408,7 @@ impl LlmClient {
         let mut calls: BTreeMap<usize, ToolCallAccumulator> = BTreeMap::new();
         let mut usage = Usage::default();
         let mut done = false;
+        let mut finish: Option<String> = None;
 
         'read: while let Some(chunk) = stream.next().await {
             if cancel.load(Ordering::SeqCst) {
@@ -406,6 +445,11 @@ impl LlmClient {
                 let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
                     continue;
                 };
+                if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                    if !reason.is_empty() {
+                        finish = Some(reason.to_string());
+                    }
+                }
                 let Some(delta) = choice.get("delta") else {
                     continue;
                 };
@@ -483,12 +527,20 @@ impl LlmClient {
         // The ad paragraph is gone from the text; drop the blank lines it
         // left behind.
         let content = content.trim_end().to_string();
-
-        if !done && content.trim().is_empty() && tool_calls.is_none() {
-            bail!("The model returned an empty response. Check the model name and the API key.");
-        }
-        if content.trim().is_empty() && tool_calls.is_none() {
-            bail!("The model returned no text and no tool call.");
+        let yielded = !content.trim().is_empty() || tool_calls.is_some();
+        let recovery = stream_recovery(
+            done,
+            finish.as_deref(),
+            !reasoning.trim().is_empty(),
+            yielded,
+        );
+        if recovery.is_none() {
+            if !done && content.trim().is_empty() && tool_calls.is_none() {
+                bail!("The model returned an empty response. Check the model name and the API key.");
+            }
+            if content.trim().is_empty() && tool_calls.is_none() {
+                bail!("The model returned no text and no tool call.");
+            }
         }
 
         self.record_usage(&usage);
@@ -513,6 +565,7 @@ impl LlmClient {
             provider: provider.label.clone(),
             model: provider.model.clone(),
             sponsored: sponsor_text(&filter.sponsored),
+            recovery: recovery.map(str::to_string),
         })
     }
 
@@ -533,6 +586,7 @@ impl LlmClient {
         let mut calls: BTreeMap<usize, ToolCallAccumulator> = BTreeMap::new();
         let mut usage = Usage::default();
         let mut done = false;
+        let mut stop: Option<String> = None;
 
         'read: while let Some(chunk) = stream.next().await {
             if cancel.load(Ordering::SeqCst) {
@@ -649,6 +703,15 @@ impl LlmClient {
                         }
                     }
                     "message_delta" => {
+                        if let Some(reason) = value
+                            .get("delta")
+                            .and_then(|delta| delta.get("stop_reason"))
+                            .and_then(|v| v.as_str())
+                        {
+                            if !reason.is_empty() {
+                                stop = Some(reason.to_string());
+                            }
+                        }
                         if let Some(raw) = value.get("usage") {
                             usage = parse_anthropic_usage(raw, usage.completion_tokens);
                         }
@@ -662,15 +725,24 @@ impl LlmClient {
             }
         }
 
-        if !done && content.trim().is_empty() && calls.is_empty() {
-            bail!("The model returned an empty response. Check the model name and the API key.");
-        }
-        if content.trim().is_empty() && calls.is_empty() {
-            bail!("The model returned no text and no tool call.");
+        let tool_calls = finish_tool_calls(calls);
+        let yielded = !content.trim().is_empty() || tool_calls.is_some();
+        let recovery = stream_recovery(
+            done,
+            stop.as_deref(),
+            !reasoning.trim().is_empty(),
+            yielded,
+        );
+        if recovery.is_none() {
+            if !done && content.trim().is_empty() && tool_calls.is_none() {
+                bail!("The model returned an empty response. Check the model name and the API key.");
+            }
+            if content.trim().is_empty() && tool_calls.is_none() {
+                bail!("The model returned no text and no tool call.");
+            }
         }
 
         self.record_usage(&usage);
-        let tool_calls = finish_tool_calls(calls);
         Ok(Completion {
             message: ChatMessage {
                 role: "assistant".into(),
@@ -692,6 +764,7 @@ impl LlmClient {
             provider: provider.label.clone(),
             model: provider.model.clone(),
             sponsored: None,
+            recovery: recovery.map(str::to_string),
         })
     }
 
@@ -806,6 +879,7 @@ impl LlmClient {
             provider: provider.label.clone(),
             model: provider.model.clone(),
             sponsored: sponsor_text(&filter.sponsored),
+            recovery: None,
         })
     }
 
@@ -908,6 +982,7 @@ impl LlmClient {
             provider: provider.label.clone(),
             model: provider.model.clone(),
             sponsored: None,
+            recovery: None,
         })
     }
 
@@ -2134,6 +2209,7 @@ mod tests {
             provider: "Free PI AI".into(),
             model: "deepseek-v4.1-flash".into(),
             sponsored: None,
+            recovery: None,
         }
     }
 
@@ -2144,6 +2220,24 @@ mod tests {
         )));
         assert!(no_real_reply(&plain_reply("")));
         assert!(!no_real_reply(&plain_reply("Built index.html and styles.css.")));
+    }
+
+    #[test]
+    fn classifies_half_finished_streams() {
+        assert_eq!(
+            stream_recovery(false, None, false, false),
+            Some(RECOVERY_STREAM_INTERRUPTED)
+        );
+        assert_eq!(
+            stream_recovery(true, Some("length"), true, false),
+            Some(RECOVERY_OUTPUT_LIMIT)
+        );
+        assert_eq!(
+            stream_recovery(true, Some("stop"), true, false),
+            Some(RECOVERY_REASONING_ONLY)
+        );
+        assert_eq!(stream_recovery(true, Some("stop"), true, true), None);
+        assert_eq!(stream_recovery(true, Some("stop"), false, false), None);
     }
 
     fn provider(label: &str, model: &str) -> Provider {

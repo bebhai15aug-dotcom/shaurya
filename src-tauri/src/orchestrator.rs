@@ -15,16 +15,19 @@ use crate::tools::{self, DiffInfo};
 use crate::{artifacts, hooks, mcp};
 use crate::AppState;
 
-const MAX_EDITOR_STEPS: usize = 160;
+const MAX_EDITOR_STEPS: usize = 400;
 const MAX_OUTPUT_IN_MESSAGE: usize = 48_000;
 /// A subagent reads and reports; it never edits, so one level is enough.
-const MAX_SUBAGENT_STEPS: usize = 30;
+const MAX_SUBAGENT_STEPS: usize = 100;
 const MAX_CONTEXT_FINDER_ROUNDS: usize = 8;
 /// The Planner may read the code its plan touches, for a few rounds.
 const MAX_PLANNER_ROUNDS: usize = 4;
 /// A project with this many files or fewer needs no Context Finder step: the
 /// Editor gets the whole file list in its prompt.
 const SMALL_PROJECT_FILES: usize = 40;
+/// How many recovery messages may follow each other in one turn before the
+/// Editor gives up on a half-finished reply.
+const MAX_STREAM_RECOVERIES: usize = 3;
 /// The share of the model's context window (in percent) that the Editor
 /// conversation may use before older steps are compacted into notes. One
 /// token is about three characters.
@@ -904,20 +907,14 @@ async fn run_editor(
     let mut model = providers[0].model.clone();
     let mut finished = false;
     let mut nudges = 0usize;
+    let mut recoveries = 0usize;
 
     for step in 0..MAX_EDITOR_STEPS {
         if cancel.load(Ordering::SeqCst) {
             bail!(llm_client::CANCELLED);
         }
-        // Near the step limit, tell the model how many steps are left so it
-        // wraps up the most important work first.
-        let steps_left = MAX_EDITOR_STEPS - step;
-        if steps_left <= 15 && steps_left % 5 == 0 {
-            messages.push(ChatMessage::user(format!(
-                "<system_reminder>Only {steps_left} steps are left in this turn. Finish the most \
-important work first, then write the final message.</system_reminder>"
-            )));
-        }
+        // The request shows how many steps are left, refreshed every step.
+        set_steps_left(&mut messages[1], MAX_EDITOR_STEPS - step);
 
         // Keep this turn inside the model's context window: older steps
         // become short notes, and the newest steps stay word for word.
@@ -965,6 +962,31 @@ important work first, then write the final message.</system_reminder>"
                 }
             })
             .await?;
+
+        // A reply that ended with reasoning only, hit the output limit, or
+        // lost its stream is continued with a tailored message, up to 3 in a
+        // row.
+        if let Some(kind) = completion.recovery.clone() {
+            recoveries += 1;
+            eprintln!("[editor] recovery {kind} #{recoveries}");
+            if recoveries > MAX_STREAM_RECOVERIES {
+                let message = recovery_give_up(&kind).to_string();
+                emit(
+                    app,
+                    thread_id,
+                    AgentEvent::TextDelta {
+                        run_id: run_id.to_string(),
+                        delta: message.clone(),
+                    },
+                );
+                summary = message;
+                finished = true;
+                break;
+            }
+            messages.push(ChatMessage::user(recovery_message(&kind)));
+            continue;
+        }
+        recoveries = 0;
 
         if let Some(ad) = &completion.sponsored {
             emit(
@@ -1101,6 +1123,55 @@ important work first, then write the final message.</system_reminder>"
         provider,
         model,
     })
+}
+
+/// The message that continues a half-finished reply, one per kind.
+fn recovery_message(kind: &str) -> &'static str {
+    match kind {
+        llm_client::RECOVERY_OUTPUT_LIMIT => {
+            "The response hit its output token limit while still reasoning, so no answer was \
+produced. Redo this step thinking much more briefly, and get to the response or tool calls \
+quickly."
+        }
+        llm_client::RECOVERY_REASONING_ONLY => {
+            "The response ended after reasoning without producing an answer or tool call. Continue \
+this step, think more briefly, and get to the response or tool calls quickly."
+        }
+        _ => {
+            "The response ended without a supported completion signal, so the output above may be \
+incomplete. Continue from where it left off (or start the step over if nothing useful arrived)."
+        }
+    }
+}
+
+/// The message shown when the model keeps ending without an answer.
+fn recovery_give_up(kind: &str) -> &'static str {
+    match kind {
+        llm_client::RECOVERY_REASONING_ONLY | llm_client::RECOVERY_OUTPUT_LIMIT => {
+            "The model kept ending after reasoning without producing a response. Try a simpler \
+request or a different model."
+        }
+        _ => {
+            "Shaurya could not confirm that the provider finished its response after several \
+tries. This can be a connection problem or an incompatible provider response. Check the provider \
+settings or try a different model."
+        }
+    }
+}
+
+/// The Editor request carries how many steps are left in this turn. The line
+/// is refreshed every step, like Freebuff's REMAINING_STEPS.
+fn set_steps_left(message: &mut ChatMessage, steps_left: usize) {
+    const MARK: &str = "\n\nSteps left this turn: ";
+    let Some(text) = message.content.as_mut() else {
+        return;
+    };
+    if let Some(index) = text.rfind(MARK) {
+        text.truncate(index);
+    }
+    text.push_str(&format!(
+        "{MARK}{steps_left}. Finish the most important work first, then call end_turn with the final message."
+    ));
 }
 
 /// The model stopped without a tool call. A reply that asks the user a
@@ -2146,6 +2217,27 @@ mod tests {
         assert!(!needs_push(
             "Created index.html, styles.css and app.js, and checked them with node --check."
         ));
+    }
+
+    #[test]
+    fn the_steps_line_is_refreshed_each_step() {
+        let mut message = ChatMessage::user("Do the work.");
+        set_steps_left(&mut message, 400);
+        set_steps_left(&mut message, 399);
+        let text = message.content.unwrap_or_default();
+        assert_eq!(text.matches("Steps left this turn: ").count(), 1);
+        assert!(text.ends_with(
+            "Steps left this turn: 399. Finish the most important work first, then call end_turn with the final message."
+        ));
+    }
+
+    #[test]
+    fn recovery_messages_match_the_failure() {
+        assert!(recovery_message(llm_client::RECOVERY_REASONING_ONLY).contains("reasoning"));
+        assert!(recovery_message(llm_client::RECOVERY_OUTPUT_LIMIT).contains("output token limit"));
+        assert!(recovery_message("other").contains("completion signal"));
+        assert!(recovery_give_up(llm_client::RECOVERY_REASONING_ONLY).contains("kept ending"));
+        assert!(recovery_give_up("other").contains("could not confirm"));
     }
 
     #[test]

@@ -388,9 +388,10 @@ A turn keeps its context: after a long run the older steps are compacted into
 notes, and the newest steps stay word for word. On a small project (40 files or
 fewer) the Context Finder step is skipped, and the Diff Reviewer runs only when
 files changed. The Planner may read files with the read-only tools before it
-writes the plan. The Editor stops after 160 steps; near the limit it is told
-how many steps are left. Project rules are read from `SHAURYA.md`, `AGENTS.md`,
-`CLAUDE.md` or `.knowledge.md` in the project folder.
+writes the plan. The Editor has 400 steps (the subagent 100); the request shows
+how many steps are left and the line is refreshed every step. Project rules
+are read from `SHAURYA.md`, `AGENTS.md`, `CLAUDE.md` or `.knowledge.md` in the
+project folder.
 
 Thinking text from reasoning models is kept, sent back with the next step, and
 shown in a collapsible Thinking block under the reply. `<think>` blocks, raw
@@ -402,12 +403,18 @@ offers options (A, B, C) or only announces the next step, it is nudged (up to
 three times) to pick the obvious default and keep going, or to call `end_turn`.
 Small decisions — a local admin login, the default panel setup, placeholder
 data, file names — are the editor's to make; `ask_user` is for what only the
-user knows. An ad line a gateway added (`**Sponsored:** …`) is taken out of
-the reply and shown in its own banner under the message. An empty reply or the
-gateway's canned "I could not produce a reply" text is retried up to two times
-— to the next provider with the same model when there is one — instead of
-ending the turn. In the chat, a file's diff stays folded behind View / Open,
-so the conversation stays text.
+user knows. A reply that ends after reasoning only, hits the output limit, or
+loses its stream is continued with a recovery message (up to three in a row)
+before the turn gives up. An ad line a gateway added (`**Sponsored:** …`) is
+taken out of the reply and shown in its own banner under the message. An empty
+reply or the gateway's canned "I could not produce a reply" text is retried up
+to two times — to the next provider with the same model when there is one —
+instead of ending the turn. In the chat, a file's diff stays folded behind
+View / Open, so the conversation stays text.
+
+The Checks part of the editor prompt asks for the smallest relevant check and
+says not to add tests, test scripts, screenshots or click-throughs for a
+routine change unless the user or the project asks.
 
 Settings → General has a Reasoning effort choice (Auto, Low, Medium, High). It
 is sent to OpenAI reasoning models (o-series, GPT-5 and later) and OpenRouter.
