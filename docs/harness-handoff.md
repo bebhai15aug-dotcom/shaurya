@@ -443,7 +443,8 @@ The first planned step of `docs/to-100.md` ("Now / 0.9.x"):
    text-only; Settings says the same under Model ID.
 4. CI: `.github/workflows/ci.yml` runs `npm ci`, `npx tsc --noEmit`,
    `npm run build` and `cargo test --release --lib` on `macos-latest` for
-   pushes to `main`, tags and pull requests.
+   pushes to `main`, tags and pull requests. The first run on `main` passed
+   (run 52600447073), so the workflow is proven, not just written.
 5. `docs/to-100.md` corrected where it was wrong: undo/redo/reject file
    already exist (in-memory journals, lost on quit), provider presets
    including Ollama already exist, and the 0.9.3 items are marked done.
