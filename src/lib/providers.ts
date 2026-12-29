@@ -94,6 +94,42 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   },
 ];
 
+/// True when the model can look at images, by the same family rules as
+/// `model_catalog.rs` (`policy_for`). Keep the two in step.
+export function modelSeesImages(model: string): boolean {
+  const lower = model.toLowerCase();
+  const tail = (lower.split("/").pop() ?? lower).split(":")[0].trim();
+  const visionName =
+    tail.includes("-vl") || tail.includes("vl-") || tail.includes("vision") || tail.includes("omni");
+  if (tail.includes("deepseek")) return visionName;
+  if (tail.includes("claude") || tail.includes("gemini")) return true;
+  const openaiReasoning =
+    tail.startsWith("o1") ||
+    tail.startsWith("o3") ||
+    tail.startsWith("o4") ||
+    tail.includes("gpt-5") ||
+    tail.includes("gpt-6") ||
+    tail.includes("codex");
+  if (openaiReasoning) return !tail.includes("codex-mini");
+  if (tail.includes("gpt-4o") || tail.includes("gpt-4.1") || tail.includes("gpt-4.5")) return true;
+  if (tail.includes("grok")) {
+    return tail.includes("grok-2") || tail.includes("grok-3") || tail.includes("grok-4");
+  }
+  if (
+    tail.includes("kimi") ||
+    tail.includes("moonshot") ||
+    tail.includes("glm") ||
+    tail.includes("chatglm") ||
+    tail.includes("qwen")
+  ) {
+    return visionName;
+  }
+  if (tail.includes("llama") || tail.includes("mixtral") || tail.includes("mistral")) {
+    return tail.includes("pixtral") || tail.includes("llava") || tail.includes("maverick");
+  }
+  return false;
+}
+
 export function isLocalProvider(provider: Pick<ProviderConfig, "base_url">): boolean {
   return (
     provider.base_url.includes("localhost") ||

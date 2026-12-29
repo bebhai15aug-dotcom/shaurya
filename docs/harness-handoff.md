@@ -420,6 +420,36 @@ pass, 0 nudges, no A/B/C menu (editor.log 02:53:36). Two new gaps:
 
 Version 0.9.2; 51 tests pass; tsc clean.
 
+## 0.9.3 — quoted question, context meter, vision eye, CI (29 Dec)
+
+The first planned step of `docs/to-100.md` ("Now / 0.9.x"):
+
+1. `asks_user_to_choose`: any `?` in the last 400 characters counts, not
+   only a text that ends in "?". On 0.9.2 the fix pass answered "…is it the
+   palette itself you don't like, or is the layout that feels weak? If you
+   tell me which…" and was read as `asked=false`. `editor_nudge` now takes
+   `asked` and has a question-only text when there is no A/B/C option to
+   name ("Your last reply ended with a question for the user, and it is
+   hidden from the chat now…").
+2. Context meter: `LlmClient::last_prompt_tokens()` keeps the prompt size of
+   the last request; `RunFinished` gains `context_tokens` (the window from
+   `model_catalog::policy_for`) and `context_used`. The status bar shows
+   `ctx N%` (accent at 80 %), the run line shows `1.0M tokens · ctx 41%`,
+   both with a title naming the window. Compaction logs
+   `compacted earlier steps: N messages kept, budget … chars`.
+3. Vision labels: `modelSeesImages(model)` in `src/lib/providers.ts` mirrors
+   `policy_for`; the model menu puts an eye on models that can look at
+   images and shows a note under the list when the active model is
+   text-only; Settings says the same under Model ID.
+4. CI: `.github/workflows/ci.yml` runs `npm ci`, `npx tsc --noEmit`,
+   `npm run build` and `cargo test --release --lib` on `macos-latest` for
+   pushes to `main`, tags and pull requests.
+5. `docs/to-100.md` corrected where it was wrong: undo/redo/reject file
+   already exist (in-memory journals, lost on quit), provider presets
+   including Ollama already exist, and the 0.9.3 items are marked done.
+
+Version 0.9.3; 51 tests pass; tsc clean.
+
 ## Next steps
 
 1. In the app: run the CRM-style prompt with Free PI AI active. Expect all

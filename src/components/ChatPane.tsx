@@ -7,6 +7,7 @@ import {
   ChevronRight,
   ChevronUp,
   Command,
+  Eye,
   FileCode2,
   FilePlus2,
   FileSearch,
@@ -38,8 +39,8 @@ import type {
   SettingsView,
   WorkspaceInfo,
 } from "../types";
-import { SPECIALIST_LABEL, TOOL_LABEL, toolTarget } from "../lib/format";
-import { activeProvider, modelLabel, providerReady } from "../lib/providers";
+import { SPECIALIST_LABEL, TOOL_LABEL, contextFill, formatTokens, toolTarget } from "../lib/format";
+import { activeProvider, modelLabel, modelSeesImages, providerReady } from "../lib/providers";
 import { SLASH_COMMANDS, findSlashCommand } from "../lib/slash";
 import { DiffBlock } from "./DiffBlock";
 import { Markdown } from "./Markdown";
@@ -616,7 +617,19 @@ function RunView({
 
       <div className="flex flex-wrap items-center gap-2 pt-0.5">
         {run.stats && run.stats.total_tokens > 0 && (
-          <span className="text-[11px] text-faint/80">{run.stats.total_tokens} tokens</span>
+          <span
+            className="text-[11px] text-faint/80"
+            title={
+              contextFill(run.stats) !== null
+                ? `The last step read ${formatTokens(
+                    run.stats.context_used ?? 0,
+                  )} of the ${formatTokens(run.stats.context_tokens ?? 0)} context window.`
+                : undefined
+            }
+          >
+            {formatTokens(run.stats.total_tokens)} tokens
+            {contextFill(run.stats) !== null ? ` · ctx ${contextFill(run.stats)}%` : ""}
+          </span>
         )}
         {run.cancelled && <span className="text-[11px] text-faint">Stopped.</span>}
         {run.turnId && run.hasDiff && !run.undone && !run.running && (
@@ -674,6 +687,11 @@ function ModelMenu({
               <span className="min-w-0 flex-1 truncate text-[13px] text-ink">
                 {modelLabel(provider)}
               </span>
+              {modelSeesImages(provider.model) && (
+                <span className="shrink-0 text-faint" title="Can look at images and screenshots">
+                  <Eye className="h-3.5 w-3.5" />
+                </span>
+              )}
               {!ready && (
                 <span className="shrink-0 rounded-full bg-raised px-1.5 text-[10px] text-muted">
                   key
@@ -687,6 +705,12 @@ function ModelMenu({
           <div className="px-2 py-3 text-[12px] text-muted">No providers configured.</div>
         )}
       </div>
+      {current && !modelSeesImages(current.model) && (
+        <p className="mx-1 mb-1 rounded-[7px] bg-surface-2 px-2 py-1.5 text-[11px] leading-relaxed text-faint">
+          Text-only model: it cannot see screenshots. Pick a vision model (marked with an eye —
+          Claude, Gemini, GPT-4o…) for UI work.
+        </p>
+      )}
       <div className="mt-1 border-t border-line pt-1">
         <button
           type="button"

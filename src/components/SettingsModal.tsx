@@ -45,7 +45,7 @@ import type {
   SettingsView,
   UpdateInfo,
 } from "../types";
-import { PROVIDER_PRESETS, presetToProvider } from "../lib/providers";
+import { PROVIDER_PRESETS, modelSeesImages, presetToProvider } from "../lib/providers";
 import { expiryWarning, prettyLicenseDate } from "../lib/license";
 import { ShortcutEditor } from "./ShortcutEditor";
 import { AdminPanel } from "./AdminPanel";
@@ -357,6 +357,13 @@ function ProviderCard({
       <p className="mt-1.5 text-[12px] leading-relaxed text-muted">
         The model name is the label in the model menu. Leave it empty to show the model ID.
       </p>
+      {provider.model.trim() !== "" && (
+        <p className="mt-1 text-[12px] leading-relaxed text-muted">
+          {modelSeesImages(provider.model)
+            ? "This model can look at images: attached pictures and screenshots reach it."
+            : "Text-only model: it cannot look at screenshots. For design work, use a vision model (Claude, Gemini, GPT-4o…)."}
+        </p>
+      )}
       <div className="mt-3">
         <Field
           label="API key"

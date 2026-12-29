@@ -136,6 +136,25 @@ export function updateTool(
   );
 }
 
+/// A token count the way the status bar shows it: 512, 1.2k, 1.0M.
+export function formatTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+  if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}k`;
+  return String(tokens);
+}
+
+/// How full the model's context window was on the last step, 0–100, or null
+/// when the provider did not report usage.
+export function contextFill(stats?: {
+  context_tokens?: number;
+  context_used?: number;
+}): number | null {
+  const window = stats?.context_tokens ?? 0;
+  const used = stats?.context_used ?? 0;
+  if (window <= 0 || used <= 0) return null;
+  return Math.min(100, Math.max(1, Math.round((used / window) * 100)));
+}
+
 export function relativeTime(timestamp: number): string {
   if (!timestamp) return "";
   const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));

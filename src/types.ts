@@ -192,6 +192,9 @@ export interface RunStats {
   completion_tokens: number;
   total_tokens: number;
   failovers: number;
+  /** The model's context window, and the tokens its last step read. */
+  context_tokens?: number;
+  context_used?: number;
 }
 
 type AgentEventBody =
@@ -266,6 +269,8 @@ type AgentEventBody =
       completion_tokens: number;
       total_tokens: number;
       failovers: number;
+      context_tokens: number;
+      context_used: number;
     }
   | { type: "error"; run_id: string; message: string }
   | { type: "cancelled"; run_id: string };

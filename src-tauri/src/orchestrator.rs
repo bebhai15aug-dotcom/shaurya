@@ -171,6 +171,10 @@ pub enum AgentEvent {
         completion_tokens: u64,
         total_tokens: u64,
         failovers: u64,
+        /// The model's context window in tokens, and how many tokens the
+        /// last step of the turn read. The app shows the fill as a meter.
+        context_tokens: u64,
+        context_used: u64,
     },
     Error {
         run_id: String,
@@ -646,6 +650,8 @@ fn finish(
             completion_tokens: usage.completion_tokens,
             total_tokens: usage.total_tokens,
             failovers: client.failovers(),
+            context_tokens: crate::model_catalog::policy_for(model).context_tokens,
+            context_used: client.last_prompt_tokens(),
         },
     );
 }
@@ -1045,7 +1051,15 @@ async fn run_editor(
         // become short notes, and the newest steps stay word for word.
         let budget = crate::model_catalog::compaction_chars(&model);
         if messages_chars(&messages) > budget {
-            compact_messages(client, providers, &mut messages, cancel).await;
+            if compact_messages(client, providers, &mut messages, cancel).await {
+                editor_log(
+                    state,
+                    &format!(
+                        "compacted earlier steps: {} messages kept, budget {budget} chars",
+                        messages.len()
+                    ),
+                );
+            }
         }
 
         let completion = client
@@ -1170,9 +1184,9 @@ reply_chars={count} tail={tail:?}",
             // going (or to call end_turn with the final message).
             if !read_only && nudges < MAX_NUDGES && needs_push(&summary) {
                 nudges += 1;
-                let menu = asks_user_to_choose(&summary);
-                let choice = if menu { pick_recommended(&summary) } else { None };
-                if menu {
+                let asked = asks_user_to_choose(&summary);
+                let choice = if asked { pick_recommended(&summary) } else { None };
+                if asked {
                     // The question or A/B/C menu was streamed to the chat
                     // already. Take it back, so the turn reads as work being
                     // done, not as the agent waiting for the user to pick.
@@ -1188,11 +1202,16 @@ reply_chars={count} tail={tail:?}",
                 editor_log(
                     state,
                     &format!(
-                        "nudge sent ({nudges}) menu={menu} choice={}",
+                        "nudge sent ({nudges}) asked={asked} choice={}",
                         choice.as_deref().unwrap_or("-")
                     ),
                 );
-                messages.push(ChatMessage::user(editor_nudge(nudges, &diffs, choice.as_deref())));
+                messages.push(ChatMessage::user(editor_nudge(
+                    nudges,
+                    &diffs,
+                    choice.as_deref(),
+                    asked,
+                )));
                 continue;
             }
             // Nudges are used up and the reply is still a question or an
@@ -1287,7 +1306,7 @@ final message when it is done and checked. No more questions.</system_reminder>"
                         "end_turn needs the final message in `message`. Nothing was said yet."
                             .to_string(),
                     ));
-                    messages.push(ChatMessage::user(editor_nudge(nudges, &diffs, None)));
+                    messages.push(ChatMessage::user(editor_nudge(nudges, &diffs, None, false)));
                     index += 1;
                     continue;
                 }
@@ -1610,7 +1629,7 @@ fn editor_log(state: &AppState, line: &str) {
 /// answer to a nudge it says the tool calls must be in this message, and when
 /// the reply was an A/B/C menu or a question for the user it says the menu is
 /// hidden and names the option to go with.
-fn editor_nudge(nudges_sent: usize, diffs: &[DiffInfo], choice: Option<&str>) -> String {
+fn editor_nudge(nudges_sent: usize, diffs: &[DiffInfo], choice: Option<&str>, asked: bool) -> String {
     let mut text = String::from("<system_reminder>You stopped without calling a tool. ");
     if !diffs.is_empty() {
         let mut files: Vec<&str> = Vec::new();
@@ -1641,6 +1660,12 @@ is hidden from the chat now. The user will not answer it: go with option {choice
 do the work with tool calls in THIS SAME message, and say in one line what you chose. Do not \
 write another menu. "
         ));
+    } else if asked {
+        text.push_str(
+            "Your last reply ended with a question for the user, and it is hidden from the \
+chat now. The user will not answer it: decide it yourself, say in one line what you chose, \
+and do the work with tool calls in THIS SAME message. ",
+        );
     } else {
         text.push_str(
             "If the request is not finished, or you asked the user to pick something you can \
@@ -1656,10 +1681,12 @@ call end_turn with the final message and no question.</system_reminder>",
 }
 
 /// The reply asks the user to choose: it ends with an A/B/C menu (two or more
-/// options each on its own line) or with a question ("Which one?").
+/// options each on its own line) or with a question in its last lines — a
+/// plain "Which one?", or a question sentence followed by "tell me if…".
 fn asks_user_to_choose(text: &str) -> bool {
-    let trimmed = text.trim_end().trim_end_matches(['*', '_', '"', '”']);
-    if trimmed.ends_with('?') {
+    let count = text.chars().count();
+    let tail: String = text.chars().skip(count.saturating_sub(400)).collect();
+    if tail.contains('?') {
         return true;
     }
     let mut letters: Vec<char> = Vec::new();
@@ -1922,20 +1949,20 @@ async fn compact_messages(
     providers: &[Provider],
     messages: &mut Vec<ChatMessage>,
     cancel: &Arc<AtomicBool>,
-) {
+) -> bool {
     if messages.len() <= 7 {
-        return;
+        return false;
     }
     let mut split = messages.len() - 5;
     while split < messages.len() && messages[split].role == "tool" {
         split += 1;
     }
     if split <= 2 || split >= messages.len() {
-        return;
+        return false;
     }
     let transcript = transcript_for_summary(&messages[2..split]);
     if transcript.trim().is_empty() {
-        return;
+        return false;
     }
     let request = vec![
         ChatMessage::system(COMPACT_SUMMARY_PROMPT),
@@ -1959,6 +1986,7 @@ async fn compact_messages(
     )));
     next.extend(rest);
     *messages = next;
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2870,10 +2898,10 @@ temperature for the ground and backdrop, and the misleading token name."
             before: String::new(),
             after: String::new(),
         };
-        let first = editor_nudge(1, &[], None);
+        let first = editor_nudge(1, &[], None, false);
         assert!(first.contains("THIS SAME message"));
         assert!(!first.contains("Your last reply had no tool call"));
-        let again = editor_nudge(2, &[diff("a.blade.php"), diff("b.blade.php")], None);
+        let again = editor_nudge(2, &[diff("a.blade.php"), diff("b.blade.php")], None, false);
         assert!(again.contains("Your last reply had no tool call"));
         assert!(again.contains("You already changed 2 files"));
         assert!(again.contains("a.blade.php"));
@@ -2886,10 +2914,21 @@ temperature for the ground and backdrop, and the misleading token name."
         assert!(!asks_user_to_choose("Built it and ran the tests. All green."));
         assert!(!asks_user_to_choose("A single option: A) the default."));
         assert!(asks_user_to_choose("Should I wire the contact form to a service?"));
-        let nudge = editor_nudge(1, &[], pick_recommended(menu).as_deref());
+        // The 0.9.2 miss: a question inside the last lines, then a closing
+        // sentence, so the text does not end in "?".
+        assert!(asks_user_to_choose(
+            "is it the palette itself you don't like (charcoal + red), or is it the layout \
+that feels weak? If you tell me which, the next change will be one you can actually see.\""
+        ));
+        let nudge = editor_nudge(1, &[], pick_recommended(menu).as_deref(), true);
         assert!(nudge.contains("hidden from the chat"));
         assert!(nudge.contains("go with option A yourself"));
         assert!(!nudge.contains("pick the obvious default"));
+        // A question with no menu options: the nudge still says the question
+        // is hidden and that the model decides it.
+        let question = editor_nudge(1, &[], None, true);
+        assert!(question.contains("ended with a question for the user"));
+        assert!(!question.contains("pick the obvious default"));
     }
 
     #[test]

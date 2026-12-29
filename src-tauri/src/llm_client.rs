@@ -275,6 +275,9 @@ pub struct LlmClient {
     failovers: AtomicU64,
     prompt_tokens: AtomicU64,
     completion_tokens: AtomicU64,
+    /// Prompt tokens of the most recent request: how big the context the
+    /// model just read was.
+    last_prompt_tokens: AtomicU64,
 }
 
 impl LlmClient {
@@ -292,6 +295,7 @@ impl LlmClient {
             failovers: AtomicU64::new(0),
             prompt_tokens: AtomicU64::new(0),
             completion_tokens: AtomicU64::new(0),
+            last_prompt_tokens: AtomicU64::new(0),
         }
     }
 
@@ -309,11 +313,19 @@ impl LlmClient {
         }
     }
 
+    /// Prompt tokens of the most recent request: the size of the context the
+    /// model just read.
+    pub fn last_prompt_tokens(&self) -> u64 {
+        self.last_prompt_tokens.load(Ordering::SeqCst)
+    }
+
     fn record_usage(&self, usage: &Usage) {
         self.prompt_tokens
             .fetch_add(usage.prompt_tokens, Ordering::SeqCst);
         self.completion_tokens
             .fetch_add(usage.completion_tokens, Ordering::SeqCst);
+        self.last_prompt_tokens
+            .store(usage.prompt_tokens, Ordering::SeqCst);
     }
 
     /// Streaming chat completion. Text deltas and provider switches go to the

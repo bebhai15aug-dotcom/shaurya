@@ -1,5 +1,6 @@
 import type { AgentTab, GitInfo, Run, Settings, SettingsView } from "../types";
 import { activeProvider, modelLabel } from "../lib/providers";
+import { contextFill, formatTokens } from "../lib/format";
 import { AlertTriangle, GitBranch } from "lucide-react";
 
 interface StatusBarProps {
@@ -13,11 +14,6 @@ interface StatusBarProps {
 
 const TEMPERATURES = [0, 0.2, 0.5, 0.8, 1];
 
-function formatTokens(tokens: number): string {
-  if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}k`;
-  return String(tokens);
-}
-
 export function StatusBar({
   git,
   settings,
@@ -29,6 +25,7 @@ export function StatusBar({
   const provider = activeProvider(settings);
   const failovers = lastRun?.stats?.failovers ?? 0;
   const tokens = lastRun?.stats?.total_tokens ?? 0;
+  const fill = contextFill(lastRun?.stats);
   const temperatures = [...new Set([...TEMPERATURES, settings?.temperature ?? 0.2])].sort(
     (left, right) => left - right,
   );
@@ -62,6 +59,17 @@ export function StatusBar({
         {tokens > 0 && (
           <span className="hidden text-faint sm:block" title="Tokens used in the last turn">
             {formatTokens(tokens)} tok
+          </span>
+        )}
+
+        {fill !== null && lastRun?.stats && (
+          <span
+            className={`hidden sm:block ${fill >= 80 ? "text-accentSoft" : "text-faint"}`}
+            title={`The last step read ${formatTokens(
+              lastRun.stats.context_used ?? 0,
+            )} of the ${formatTokens(lastRun.stats.context_tokens ?? 0)} context window.`}
+          >
+            ctx {fill}%
           </span>
         )}
 

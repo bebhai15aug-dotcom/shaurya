@@ -823,6 +823,8 @@ export default function App() {
                   completion_tokens: event.completion_tokens,
                   total_tokens: event.total_tokens,
                   failovers: event.failovers,
+                  context_tokens: event.context_tokens,
+                  context_used: event.context_used,
                 },
                 items,
               };
