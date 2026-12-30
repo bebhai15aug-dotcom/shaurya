@@ -477,7 +477,8 @@ Items 1 and 2 of the 0.10 block in `docs/to-100.md`.
    hitting; each pass logs `trimmed old tool results: A -> B chars, N tool
    results` in `editor.log`. The pass is idempotent and unit-tested.
 
-Version 0.10.0; 53 tests pass; tsc clean.
+Version 0.10.0; 53 tests pass; tsc clean; the CI run on the `v0.10.0` tag
+passed.
 
 ## Next steps
 
