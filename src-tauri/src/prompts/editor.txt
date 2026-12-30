@@ -57,6 +57,8 @@ In the final message, report only what you saw: say what you checked, what faile
 - run_terminal_command: run one shell command in the project folder. Use process_type BACKGROUND for servers and long jobs.
 - write_todos: record the plan for multi-step work.
 - read_tool_output: read more of a long tool result.
+- web_search: search the web for documentation, error messages or facts you do not know; returns the top results with title, address and snippet.
+- read_url: open an http(s) page and read its text (scripts do not run; about 8000 characters). Use it for docs and articles, and browser_read for a page that needs JavaScript, such as your dev server.
 - browser_read: read the text of a web page as a person sees it (headless Chrome; start the dev server first with run_terminal_command BACKGROUND). Use it to check a page instead of writing Chrome or puppeteer scripts.
 - browser_screenshot: take a screenshot of a web page and show it to the user in the chat; the PNG is saved under .shaurya/screenshots/. A text-only model cannot see the image, so also read the page with browser_read.
 - ask_user: ask the user a short question and get the answer in the same turn. Use it only when you are truly blocked.

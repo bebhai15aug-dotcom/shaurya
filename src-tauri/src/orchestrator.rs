@@ -36,6 +36,14 @@ const BATCHING_GUIDANCE: &str = "# Work in batches\n\nMake every tool call that 
 /// How many nudges may follow each other in one turn when the Editor keeps
 /// stopping without tool calls.
 const MAX_NUDGES: usize = 6;
+/// Tool results older than this are cut to a short head once a turn grows
+/// past half its context budget; the newest ones stay whole. The pass runs
+/// at most every few tool results, so the prompt prefix stays the same
+/// between steps and provider-side caches keep hitting.
+const KEEP_RECENT_TOOL_RESULTS: usize = 10;
+const PRUNE_EVERY_TOOL_RESULTS: usize = 6;
+const TRIMMED_OUTPUT_CHARS: usize = 240;
+const TRIMMED_OUTPUT_MARK: &str = "(older output trimmed to save context)";
 /// Char budgets for chat memory. One token is about four characters.
 const MAX_HISTORY_CHARS: usize = 48_000;
 const RECENT_HISTORY_CHARS: usize = 16_000;
@@ -1030,6 +1038,7 @@ async fn run_editor(
     let mut todo_nudges = 0usize;
     let mut todo_key_at_nudge: Option<String> = None;
     let mut auto_picked = false;
+    let mut pruned_at_tools = 0usize;
 
     editor_log(
         state,
@@ -1050,6 +1059,29 @@ async fn run_editor(
         // Keep this turn inside the model's context window: older steps
         // become short notes, and the newest steps stay word for word.
         let budget = crate::model_catalog::compaction_chars(&model);
+        // A turn that grows past half its context budget trims its oldest
+        // tool results first: cheap, and it pushes compaction away.
+        let tool_results = messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .count();
+        if messages_chars(&messages) > budget / 2
+            && tool_results >= pruned_at_tools + PRUNE_EVERY_TOOL_RESULTS
+        {
+            let before = messages_chars(&messages);
+            prune_old_tool_outputs(&mut messages);
+            let after = messages_chars(&messages);
+            pruned_at_tools = tool_results;
+            if after < before {
+                editor_log(
+                    state,
+                    &format!(
+                        "trimmed old tool results: {before} -> {after} chars, \
+{tool_results} tool results"
+                    ),
+                );
+            }
+        }
         if messages_chars(&messages) > budget {
             if compact_messages(client, providers, &mut messages, cancel).await {
                 editor_log(
@@ -1678,6 +1710,34 @@ calls in THIS SAME message — a text-only reply stops the turn again. ",
 call end_turn with the final message and no question.</system_reminder>",
     );
     text
+}
+
+/// Cut old tool results to a short head once a turn is over half its context
+/// budget. The newest results stay whole, and the pass is idempotent.
+fn prune_old_tool_outputs(messages: &mut [ChatMessage]) {
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role == "tool")
+        .map(|(index, _)| index)
+        .collect();
+    if tool_indices.len() <= KEEP_RECENT_TOOL_RESULTS {
+        return;
+    }
+    let cut = tool_indices.len() - KEEP_RECENT_TOOL_RESULTS;
+    for &index in &tool_indices[..cut] {
+        let message = &mut messages[index];
+        if let Some(content) = message.content.as_mut() {
+            if !content.ends_with(TRIMMED_OUTPUT_MARK)
+                && content.chars().count() > TRIMMED_OUTPUT_CHARS
+            {
+                let head: String = content.chars().take(TRIMMED_OUTPUT_CHARS).collect();
+                *content = format!("{head}\n… {TRIMMED_OUTPUT_MARK}");
+            }
+        }
+        // Images in an old result cost more than any text: let them go too.
+        message.images.clear();
+    }
 }
 
 /// The reply asks the user to choose: it ends with an A/B/C menu (two or more
@@ -2905,6 +2965,41 @@ temperature for the ground and backdrop, and the misleading token name."
         assert!(again.contains("Your last reply had no tool call"));
         assert!(again.contains("You already changed 2 files"));
         assert!(again.contains("a.blade.php"));
+    }
+
+    #[test]
+    fn old_tool_results_are_trimmed_but_the_newest_stay_whole() {
+        let mut messages = vec![ChatMessage::system("s"), ChatMessage::user("u")];
+        for index in 0..14 {
+            messages.push(ChatMessage::tool_result(
+                &format!("call-{index}"),
+                "read_file",
+                format!("result {index} {}", "x".repeat(600)),
+            ));
+        }
+        prune_old_tool_outputs(&mut messages);
+        let tools: Vec<&ChatMessage> = messages.iter().filter(|m| m.role == "tool").collect();
+        for (index, message) in tools.iter().enumerate() {
+            let content = message.content.as_deref().unwrap_or("");
+            if index < 4 {
+                assert!(content.ends_with(TRIMMED_OUTPUT_MARK), "tool {index}");
+                assert!(content.chars().count() < 400);
+            } else {
+                assert!(content.chars().count() > 600, "tool {index}");
+                assert!(!content.contains("trimmed"));
+            }
+        }
+        let snapshot: Vec<String> = tools
+            .iter()
+            .map(|message| message.content.clone().unwrap_or_default())
+            .collect();
+        prune_old_tool_outputs(&mut messages);
+        let again: Vec<String> = messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .map(|message| message.content.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(snapshot, again);
     }
 
     #[test]

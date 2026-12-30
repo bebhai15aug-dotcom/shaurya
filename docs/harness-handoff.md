@@ -451,18 +451,47 @@ The first planned step of `docs/to-100.md` ("Now / 0.9.x"):
 
 Version 0.9.3; 51 tests pass; tsc clean.
 
+## 0.10.0 — web tools and the token diet (30 Dec)
+
+Items 1 and 2 of the 0.10 block in `docs/to-100.md`.
+
+1. **`web_search`** (read-only): GETs DuckDuckGo's HTML results page
+   (`https://html.duckduckgo.com/html/?q=…`) with a browser user-agent,
+   parses the `result__a` / `result__snippet` anchors (`duckduckgo_results`),
+   turns `uddg=` redirect links into the real address and returns up to 6
+   results as `title / url / snippet`. No key, no signup. Checked against the
+   live page: 10 anchors parsed, the first three results are the real
+   Laravel validation pages.
+2. **`read_url`** (read-only): plain HTTP GET with the same client (25 s
+   timeout, 2 MB cap), HTML turned into text with `html_to_text`, cut to
+   8000 characters. Answers "not a text page" for images/PDFs and 4xx/5xx
+   with the status. Scripts do not run — the prompt says to use
+   `browser_read` for a page that needs JavaScript.
+3. Both are in `read_only_definitions()`, so the planner, plan mode and
+   subagents get them; `editor.txt` and `planner.txt` list them.
+4. **Token diet:** `prune_old_tool_outputs` cuts tool results older than the
+   newest 10 to a 240-character head (`… (older output trimmed to save
+   context)`) and drops their images. It runs only once a turn is over half
+   its context budget and at most once every 6 new tool results, so the
+   prompt prefix stays the same between steps and provider-side caches keep
+   hitting; each pass logs `trimmed old tool results: A -> B chars, N tool
+   results` in `editor.log`. The pass is idempotent and unit-tested.
+
+Version 0.10.0; 53 tests pass; tsc clean.
+
 ## Next steps
 
-1. In the app: run the CRM-style prompt with Free PI AI active. Expect all
-   files to be written, a "The reply came back empty…" notice when the free
-   gateway hiccups, and no A/B/C menu at the end.
-2. Check the Sponsored banner under an assistant reply and the Question card
-   when the Editor calls `ask_user`.
-3. Grant Full Disk Access: System Settings → Privacy & Security → Full Disk
-   Access → add `/Applications/Shaurya.app` (needed for shell commands in
-   Desktop folders). Restart Shaurya.
-4. Test with SandBase as the active provider for failover and reasoning
-   replay.
+1. In the app, on 0.10.0: ask a question that needs the web ("what changed in
+   Laravel 12 validation?") and watch `web_search` / `read_url` in the tool
+   list; then a long multi-file turn and check `editor.log` for
+   `trimmed old tool results` and a lower `ctx N%`.
+2. The vision path (A1/A4): needs a vision-capable model in Settings — the
+   three configured providers (`deepseek-v4.1-flash`, `glm-5.3-flash`) are
+   text-only. Add a Gemini, Claude or GPT-4o key; the model menu marks it
+   with an eye (0.9.3).
+3. Still open from `docs/to-100.md`: B1 (per-turn digest into the next
+   turn's history), C1 (plan mode live test), F1 (approval layer), H2 (eval
+   suite), J1 (LICENSE — the owner's choice).
 
 ## Reference paths (read-only)
 

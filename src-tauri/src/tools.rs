@@ -38,6 +38,12 @@ const IGNORED_DIRS: &[&str] = &[
 ];
 
 const MAX_TOOL_OUTPUT: usize = 60_000;
+/// read_url keeps at most this much page text, and reads at most this many
+/// bytes of the page.
+const MAX_READ_URL_CHARS: usize = 8000;
+const MAX_READ_URL_BYTES: usize = 2_000_000;
+/// web_search returns at most this many results.
+const MAX_SEARCH_RESULTS: usize = 6;
 const MAX_STORED_OUTPUTS: usize = 200;
 
 /// Full tool outputs that were too long for the chat message. The agent reads
@@ -716,6 +722,34 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "web_search",
+                "description": "Search the web and get the top results with title, address and a short snippet. Use it for documentation, error messages or facts you do not know; then open a promising result with read_url.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "The search words." }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_url",
+                "description": "Open an http(s) web page and read its text (scripts and styles removed, about 8000 characters kept). Scripts do not run: use browser_read for a page that needs JavaScript, such as a dev server.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "The full http or https address." }
+                    },
+                    "required": ["url"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "ask_user",
                 "description": "Ask the user a short question and wait for the answer in this same turn. Use it only when you are truly blocked by something only the user knows or must decide; otherwise pick a sensible option yourself and carry on. Give each question two to four short options when you can, and put the recommended one first with \"(Recommended)\" at the end of its label. The user may also type an answer or skip.",
                 "parameters": {
@@ -804,6 +838,8 @@ pub fn read_only_definitions() -> Vec<Value> {
                     | Some("exit_plan")
                     | Some("browser_read")
                     | Some("browser_screenshot")
+                    | Some("web_search")
+                    | Some("read_url")
             )
         })
         .collect()
@@ -833,6 +869,8 @@ pub async fn execute(
         "write_todos" => tool_todos(args),
         "browser_read" => tool_browser_read(args).await,
         "browser_screenshot" => tool_browser_screenshot(root, args).await,
+        "web_search" => tool_web_search(args).await,
+        "read_url" => tool_read_url(args).await,
         "read_tool_output" => tool_read_tool_output(outputs, args).await,
         "edit_file" | "write_file" | "run_terminal_command" if !allow_mutation => {
             ToolOutcome::error(format!(
@@ -1474,6 +1512,241 @@ async fn tool_browser_screenshot(root: &Path, args: &Value) -> ToolOutcome {
             name: relative,
         }],
     )
+}
+
+/// A plain HTTP client for web_search and read_url: a browser-like
+/// user-agent (search pages refuse a bare client), a short timeout.
+fn web_client() -> std::result::Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        )
+        .timeout(Duration::from_secs(25))
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| format!("Could not start the web client: {error}"))
+}
+
+fn url_encode_query(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            if let Some(value) = hex.and_then(|pair| u8::from_str_radix(pair, 16).ok()) {
+                out.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_html(text: &str) -> String {
+    let without_tags = regex::Regex::new(r"(?s)<[^>]*>")
+        .map(|re| re.replace_all(text, " ").into_owned())
+        .unwrap_or_else(|_| text.to_string());
+    without_tags
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The real address behind a DuckDuckGo result link
+/// (`//duckduckgo.com/l/?uddg=<encoded url>&rut=…`).
+fn duckduckgo_url(href: &str) -> String {
+    if let Some(start) = href.find("uddg=") {
+        let rest = &href[start + 5..];
+        let encoded = rest.split('&').next().unwrap_or(rest);
+        let decoded = percent_decode(encoded);
+        if decoded.starts_with("http://") || decoded.starts_with("https://") {
+            return decoded;
+        }
+    }
+    if let Some(stripped) = href.strip_prefix("//") {
+        return format!("https://{stripped}");
+    }
+    href.to_string()
+}
+
+/// Title, address and snippet of each DuckDuckGo HTML result.
+fn duckduckgo_results(html: &str) -> Vec<(String, String, String)> {
+    let Ok(open_tag) = regex::Regex::new(r#"(?is)<a\b[^>]*class="[^"]*result__a[^"]*"[^>]*>"#) else {
+        return Vec::new();
+    };
+    let Ok(href_re) = regex::Regex::new(r#"(?i)href="([^"]+)""#) else {
+        return Vec::new();
+    };
+    let snippets: Vec<String> =
+        regex::Regex::new(r#"(?is)<a\b[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>"#)
+            .map(|re| {
+                re.captures_iter(html)
+                    .filter_map(|caps| caps.get(1).map(|found| strip_html(found.as_str())))
+                    .collect()
+            })
+            .unwrap_or_default();
+    let mut results: Vec<(String, String, String)> = Vec::new();
+    for (index, found) in open_tag.find_iter(html).enumerate() {
+        if results.len() >= MAX_SEARCH_RESULTS {
+            break;
+        }
+        let tag = found.as_str();
+        let Some(href) = href_re.captures(tag).and_then(|caps| caps.get(1)) else {
+            continue;
+        };
+        let rest = &html[found.end()..];
+        let title = strip_html(&rest[..rest.find("</a>").unwrap_or(0)]);
+        let url = duckduckgo_url(href.as_str());
+        if title.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        let snippet = snippets.get(index).cloned().unwrap_or_default();
+        results.push((title, url, snippet));
+    }
+    results
+}
+
+async fn tool_web_search(args: &Value) -> ToolOutcome {
+    let Some(query) = args
+        .get("query")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+    else {
+        return ToolOutcome::error("web_search needs a `query`.");
+    };
+    let client = match web_client() {
+        Ok(client) => client,
+        Err(error) => return ToolOutcome::error(error),
+    };
+    let url = format!(
+        "https://html.duckduckgo.com/html/?q={}",
+        url_encode_query(query)
+    );
+    let response = tokio::time::timeout(Duration::from_secs(20), client.get(&url).send()).await;
+    let response = match response {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => return ToolOutcome::error(format!("The search failed: {error}")),
+        Err(_) => return ToolOutcome::error("The search took too long."),
+    };
+    if !response.status().is_success() {
+        return ToolOutcome::error(format!("The search answered {}.", response.status()));
+    }
+    let html = match response.text().await {
+        Ok(html) => html,
+        Err(error) => {
+            return ToolOutcome::error(format!("Could not read the search page: {error}"))
+        }
+    };
+    let html: String = html.chars().take(600_000).collect();
+    let results = duckduckgo_results(&html);
+    if results.is_empty() {
+        return ToolOutcome::error(format!(
+            "No results for \"{query}\". The search page may be busy; try other words, or open \
+a page you know with read_url."
+        ));
+    }
+    let mut out = format!("Results for \"{query}\":\n");
+    for (index, (title, url, snippet)) in results.iter().enumerate() {
+        out.push_str(&format!("{}. {title}\n   {url}\n", index + 1));
+        if !snippet.is_empty() {
+            out.push_str(&format!("   {snippet}\n"));
+        }
+    }
+    ToolOutcome::ok(out)
+}
+
+async fn tool_read_url(args: &Value) -> ToolOutcome {
+    let Some(raw) = args.get("url").and_then(|value| value.as_str()) else {
+        return ToolOutcome::error("read_url needs a `url`.");
+    };
+    let url = match web_url(raw) {
+        Ok(url) => url,
+        Err(error) => return ToolOutcome::error(error),
+    };
+    let client = match web_client() {
+        Ok(client) => client,
+        Err(error) => return ToolOutcome::error(error),
+    };
+    let response = tokio::time::timeout(Duration::from_secs(25), client.get(&url).send()).await;
+    let response = match response {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => return ToolOutcome::error(format!("Could not open {url}: {error}")),
+        Err(_) => return ToolOutcome::error(format!("{url} took too long to answer.")),
+    };
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    if !status.is_success() {
+        return ToolOutcome::error(format!(
+            "{url} answered {} {}.",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("")
+        ));
+    }
+    if content_type.starts_with("image/")
+        || content_type.starts_with("video/")
+        || content_type.starts_with("audio/")
+        || content_type.contains("pdf")
+        || content_type.contains("octet-stream")
+    {
+        return ToolOutcome::error(format!(
+            "{url} is not a text page ({content_type}). Use browser_screenshot to look at it, \
+or download it with the terminal."
+        ));
+    }
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => return ToolOutcome::error(format!("Could not read {url}: {error}")),
+    };
+    let slice = &bytes[..bytes.len().min(MAX_READ_URL_BYTES)];
+    let body = String::from_utf8_lossy(slice).into_owned();
+    let looks_like_html = content_type.contains("html") || body.trim_start().starts_with('<');
+    let text = if looks_like_html {
+        html_to_text(&body)
+    } else {
+        body
+    };
+    if text.trim().is_empty() {
+        return ToolOutcome::error(format!("No readable text at {url}."));
+    }
+    let count = text.chars().count();
+    let clipped: String = text.chars().take(MAX_READ_URL_CHARS).collect();
+    let note = if count > MAX_READ_URL_CHARS {
+        format!("\n… (cut at {MAX_READ_URL_CHARS} of {count} characters)")
+    } else {
+        String::new()
+    };
+    ToolOutcome::ok(format!("<page url=\"{url}\">\n{clipped}{note}\n</page>"))
 }
 
 fn tool_todos(args: &Value) -> ToolOutcome {
@@ -2250,5 +2523,31 @@ mod glob_and_fuzzy_tests {
         let page = outputs.read(&id, 2, 1).await.expect("page");
         assert!(page.contains("line two"));
         assert!(!page.contains("line one"));
+    }
+
+    #[test]
+    fn duckduckgo_results_give_title_url_and_snippet() {
+        let html = r#"
+        <div class="result__body">
+          <h2 class="result__title">
+            <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Flaravel.com%2Fdocs%2F%7Bversion%7D%2Fvalidation&amp;rut=abc">Laravel <b>validation</b> docs</a>
+          </h2>
+          <a class="result__snippet" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Flaravel.com%2Fdocs">Required fields &amp; rules explained.</a>
+        </div>
+        <div class="result__body">
+          <h2 class="result__title">
+            <a rel="nofollow" class="result__a" href="https://example.org/guide">A plain link</a>
+          </h2>
+          <a class="result__snippet" href="https://example.org/guide">Second snippet.</a>
+        </div>
+        "#;
+        let results = duckduckgo_results(html);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0, "Laravel validation docs");
+        assert_eq!(results[0].1, "https://laravel.com/docs/{version}/validation");
+        assert_eq!(results[0].2, "Required fields & rules explained.");
+        assert_eq!(results[1].1, "https://example.org/guide");
+        assert_eq!(url_encode_query("laravel validation"), "laravel+validation");
+        assert_eq!(percent_decode("a%20b%2Fc+d"), "a b/c+d");
     }
 }
