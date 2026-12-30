@@ -6,18 +6,22 @@ import {
   Box,
   ChevronDown,
   ChevronRight,
+  Cloud,
+  Flame,
   FolderPlus,
+  Gift,
   Globe,
   Laptop,
   MessageCircle,
   MoreHorizontal,
+  Palette,
   Pencil,
   Pin,
   PinOff,
   Puzzle,
   RefreshCw,
   Search,
-  Settings,
+  Smartphone,
   SquarePen,
   Trash2,
 } from "lucide-react";
@@ -57,6 +61,7 @@ interface ChatRow {
   tokens: number;
   draft: boolean;
   pinned: boolean;
+  model: string;
 }
 
 interface ProjectGroup {
@@ -69,11 +74,13 @@ function RailButton({
   label,
   onClick,
   children,
+  badge,
 }: {
   active: boolean;
   label: string;
   onClick: () => void;
   children: ReactNode;
+  badge?: number;
 }) {
   return (
     <button
@@ -82,12 +89,27 @@ function RailButton({
       title={label}
       aria-label={label}
       aria-pressed={active}
-      className={`focus-ring grid h-9 w-9 place-items-center rounded-full transition ${
+      className={`focus-ring relative grid h-9 w-9 place-items-center rounded-full transition ${
         active ? "text-accent" : "text-ink/70 hover:bg-black/[0.05] hover:text-ink"
       }`}
     >
       {children}
+      {badge ? (
+        <span className="pointer-events-none absolute -right-0.5 -top-0.5 grid h-[15px] min-w-[15px] place-items-center rounded-full bg-[#E0453A] px-1 text-[9px] font-bold leading-none text-white ring-2 ring-white">
+          {badge}
+        </span>
+      ) : null}
     </button>
+  );
+}
+
+/// The little whale that marks a DeepSeek chat, like FreeMilk's row glyph.
+function WhaleGlyph() {
+  return (
+    <svg viewBox="0 0 24 24" className="h-3.5 w-3.5 shrink-0 text-[#8a8f98]" aria-hidden fill="currentColor">
+      <path d="M3 13c0-3.6 3.1-6.5 7.2-6.5 3.4 0 5.7 1.7 6.7 4.2 1.4-.2 2.6-1 3.4-2.3.4 2.3-.5 4.3-2.3 5.4-.5 2.4-2.9 4.2-6.2 4.2H6.3C4.4 18 3 16.2 3 13z" />
+      <circle cx="8.2" cy="11.6" r="1.1" fill="#fff" />
+    </svg>
   );
 }
 
@@ -153,26 +175,26 @@ export function WinterScene() {
   ] as const;
   return (
     <div
-      className="pointer-events-none absolute inset-x-0 bottom-0 z-0 h-[320px] overflow-hidden"
+      className="pointer-events-none absolute inset-x-0 bottom-0 z-0 h-[400px] overflow-hidden"
       aria-hidden
     >
-      <svg viewBox="0 0 1200 320" preserveAspectRatio="xMidYMax slice" className="h-full w-full">
+      <svg viewBox="0 0 1200 400" preserveAspectRatio="xMidYMax slice" className="h-full w-full">
         <path
-          d="M0 205 Q150 175 300 200 T600 204 T900 196 T1200 208 V320 H0 Z"
+          d="M0 236 Q150 210 300 230 T600 234 T900 226 T1200 238 V400 H0 Z"
           fill="#dfe3ef"
-          opacity="0.85"
+          opacity="0.9"
         />
-        <path d="M0 244 Q200 222 420 246 T800 244 T1200 250 V320 H0 Z" fill="#e9ecf4" />
-        <path d="M0 278 Q300 264 600 280 T1200 274 V320 H0 Z" fill="#f5f6fa" />
+        <path d="M0 276 Q200 256 420 280 T800 278 T1200 284 V400 H0 Z" fill="#e9ecf4" />
+        <path d="M0 318 Q300 304 600 320 T1200 314 V400 H0 Z" fill="#f5f6fa" />
         {/* barn */}
-        <g transform="translate(196 186)" opacity="0.9">
+        <g transform="translate(176 164)" opacity="0.92">
           <rect x="0" y="24" width="44" height="34" fill="#ecd3c4" />
           <path d="M-6 26 L22 0 L50 26 Z" fill="#d99a80" />
           <rect x="17" y="40" width="10" height="18" fill="#c08a72" />
           <rect x="31" y="32" width="8" height="8" fill="#f7ece4" />
         </g>
         {/* tree */}
-        <g transform="translate(392 118)">
+        <g transform="translate(390 48)">
           <rect x="24" y="150" width="10" height="18" fill="#8b6a52" />
           <polygon points="29,0 10,46 48,46" fill="#7fae8f" />
           <polygon points="29,28 0,92 58,92" fill="#6f9f82" />
@@ -183,7 +205,7 @@ export function WinterScene() {
           <polygon points="29,-8 35,2 23,2" fill="#f4d06f" />
         </g>
         {/* cow */}
-        <g transform="translate(556 196)">
+        <g transform="translate(556 132)">
           <ellipse
             cx="58"
             cy="40"
@@ -215,12 +237,12 @@ export function WinterScene() {
           <path d="M98 36 q14 10 26 0 l2 10 q-15 9 -30 0 z" fill="#d9463c" />
         </g>
         {/* grass */}
-        <g stroke="#c9cfd8" strokeWidth="2" fill="none" opacity="0.7">
-          <path d="M120 268 l4 -10 M126 268 l0 -12 M132 268 l-4 -10" />
-          <path d="M300 288 l4 -10 M306 288 l0 -12 M312 288 l-4 -10" />
-          <path d="M770 282 l4 -10 M776 282 l0 -12 M782 282 l-4 -10" />
-          <path d="M960 270 l4 -10 M966 270 l0 -12 M972 270 l-4 -10" />
-          <path d="M1080 288 l4 -10 M1086 288 l0 -12 M1092 288 l-4 -10" />
+        <g stroke="#c9cfd8" strokeWidth="2" fill="none" opacity="0.75">
+          <path d="M120 258 l4 -10 M126 258 l0 -12 M132 258 l-4 -10" />
+          <path d="M300 292 l4 -10 M306 292 l0 -12 M312 292 l-4 -10" />
+          <path d="M770 286 l4 -10 M776 286 l0 -12 M782 286 l-4 -10" />
+          <path d="M960 264 l4 -10 M966 264 l0 -12 M972 264 l-4 -10" />
+          <path d="M1080 292 l4 -10 M1086 292 l0 -12 M1092 292 l-4 -10" />
         </g>
       </svg>
     </div>
@@ -282,6 +304,7 @@ export function Sidebar({
           tokens: session.tokens,
           draft: false,
           pinned: Boolean(chatMeta[session.id]?.pinned),
+          model: session.model ?? "",
         });
       }
       for (const tab of openTabs) {
@@ -302,6 +325,7 @@ export function Sidebar({
             tokens: 0,
             draft: true,
             pinned: Boolean(chatMeta[tab.id]?.pinned),
+            model: "",
           });
         }
       }
@@ -409,9 +433,13 @@ export function Sidebar({
           >
             {row.pinned && <Pin className="h-3 w-3 shrink-0 text-faint" />}
             <span className="min-w-0 flex-1 truncate">{row.title}</span>
-            <span className="shrink-0 text-[11px] text-faint">
-              {relativeTime(row.updatedAt)}
-            </span>
+            {row.model.toLowerCase().includes("deepseek") ? (
+              <WhaleGlyph />
+            ) : (
+              <span className="shrink-0 text-[11px] text-faint">
+                {relativeTime(row.updatedAt)}
+              </span>
+            )}
           </button>
         )}
         {!isRenaming && (
@@ -500,7 +528,12 @@ export function Sidebar({
           <SquarePen className="h-4 w-4" />
         </button>
         <div className="flex flex-col items-center gap-1 rounded-full bg-white px-1 py-2 shadow-float ring-1 ring-black/[0.04]">
-          <RailButton active label="Chats" onClick={onNewChat}>
+          <RailButton
+            active
+            label="Chats"
+            onClick={onNewChat}
+            badge={workingCount > 0 ? workingCount : undefined}
+          >
             <MessageCircle className="h-[19px] w-[19px]" />
           </RailButton>
           <RailButton active={false} label="Files panel" onClick={onOpenFiles}>
@@ -516,21 +549,38 @@ export function Sidebar({
           >
             <Globe className="h-[19px] w-[19px]" />
           </RailButton>
+          <RailButton active={false} label="License" onClick={onOpenLicense}>
+            <Cloud className="h-[19px] w-[19px]" />
+          </RailButton>
         </div>
         <div className="mt-auto flex flex-col items-center gap-1 rounded-full bg-white px-1 py-2 shadow-float ring-1 ring-black/[0.04]">
-          <RailButton active={false} label="Settings" onClick={onOpenSettings}>
-            <Settings className="h-[18px] w-[18px]" />
-          </RailButton>
-          <button
-            type="button"
-            onClick={onOpenLicense}
-            title="License details"
-            aria-label="License details"
-            className="focus-ring grid h-8 w-8 place-items-center rounded-full bg-accent text-[12px] font-semibold text-white shadow-glow transition hover:bg-accentHover"
+          <RailButton
+            active={false}
+            label="Working turns"
+            onClick={onRefreshSessions}
+            badge={workingCount > 0 ? workingCount : undefined}
           >
-            {(clientName.trim() || "S").slice(0, 1).toUpperCase()}
-          </button>
+            <Flame className="h-[18px] w-[18px]" />
+          </RailButton>
+          <RailButton active={false} label="License details" onClick={onOpenLicense}>
+            <Gift className="h-[18px] w-[18px]" />
+          </RailButton>
+          <RailButton active={false} label="Settings" onClick={onOpenSettings}>
+            <Smartphone className="h-[18px] w-[18px]" />
+          </RailButton>
+          <RailButton active={false} label="Providers and look" onClick={onOpenSettings}>
+            <Palette className="h-[18px] w-[18px]" />
+          </RailButton>
         </div>
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          title="More"
+          aria-label="More"
+          className="focus-ring grid h-8 w-8 place-items-center rounded-full text-ink/60 transition hover:bg-white/70 hover:text-ink"
+        >
+          <MoreHorizontal className="h-4 w-4" />
+        </button>
       </nav>
 
       <div className="flex w-[300px] shrink-0 flex-col rounded-[20px] bg-[#F1F0EF] shadow-[0_1px_3px_rgba(30,30,40,0.08)]">

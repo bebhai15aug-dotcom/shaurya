@@ -558,6 +558,20 @@ Second pass after comparing FreeMilk and Shaurya screenshots side by side:
 
 Version 0.13.0; 54 tests pass; tsc clean.
 
+## 0.14.0 — matching FreeMilk the rest of the way (31 Dec)
+
+- Rail: the top capsule has five icons like FreeMilk (chat with a working
+  badge, puzzle = files, box = new project, globe = search, cloud = license);
+  the bottom capsule has flame (with the working count), gift (license),
+  phone and palette (settings), and the "⋯" button sits under it.
+- Chat rows show the little whale glyph for DeepSeek chats (like FreeMilk's
+  row mark) in place of the time, and the time on other models.
+- WinterScene raised so the barn, tree and cow sit above the composer
+  (viewBox 1200x400, elements end at y ~230; the field fills behind the
+  composer).
+
+Version 0.14.0; 54 tests pass; tsc clean.
+
 ## Next steps
 
 1. In the app, on 0.10.0: ask a question that needs the web ("what changed in
