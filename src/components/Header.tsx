@@ -45,10 +45,8 @@ interface HeaderProps {
   editorActive: boolean;
   terminalOpen: boolean;
   panelOpen: boolean;
-  plan: boolean;
   canIsolate: boolean;
   merging: boolean;
-  onPlanChange: (value: boolean) => void;
   onCreateWorktree: () => void;
   onRemoveWorktree: () => void;
   onMerge: () => void;
@@ -85,10 +83,8 @@ function IconButton({
       aria-label={label}
       aria-pressed={active}
       title={label}
-      className={`focus-ring no-drag grid h-9 w-9 place-items-center rounded-full transition ${
-        active
-          ? "bg-white text-ink shadow-float ring-1 ring-black/[0.04]"
-          : "text-muted hover:bg-white/70 hover:text-ink"
+      className={`focus-ring no-drag grid h-8 w-8 place-items-center rounded-full transition ${
+        active ? "bg-white/80 text-ink" : "text-ink/70 hover:bg-white/50 hover:text-ink"
       }`}
     >
       {children}
@@ -106,10 +102,8 @@ export function Header({
   sidebarOpen,
   terminalOpen,
   panelOpen,
-  plan,
   canIsolate,
   merging,
-  onPlanChange,
   onCreateWorktree,
   onRemoveWorktree,
   onMerge,
@@ -160,33 +154,6 @@ export function Header({
           <PanelLeft className="h-4 w-4" />
         </button>
 
-        <div
-          className="flex h-8 shrink-0 items-center gap-0.5 rounded-full bg-white/80 p-1 shadow-float ring-1 ring-black/[0.04]"
-          role="group"
-          aria-label="Mode"
-        >
-          <button
-            type="button"
-            onClick={() => onPlanChange(false)}
-            aria-pressed={!plan}
-            className={`focus-ring h-6 rounded-full px-3 text-[12px] font-medium transition ${
-              !plan ? "bg-accent text-white shadow-glow" : "text-muted hover:text-ink"
-            }`}
-          >
-            Code
-          </button>
-          <button
-            type="button"
-            onClick={() => onPlanChange(true)}
-            aria-pressed={plan}
-            title="Chat in read-only Plan mode"
-            className={`focus-ring h-6 rounded-full px-3 text-[12px] font-medium transition ${
-              plan ? "bg-accent text-white shadow-glow" : "text-muted hover:text-ink"
-            }`}
-          >
-            Chat
-          </button>
-        </div>
       </div>
 
       <div className="flex min-w-0 flex-1 items-center gap-1">
@@ -197,9 +164,7 @@ export function Header({
             title={projectPath ? `Project: ${projectPath}` : "Open a project"}
             className="focus-ring flex h-9 max-w-[560px] items-center gap-1.5 rounded-full px-2 text-[14px] text-ink transition hover:bg-white/70"
           >
-            <span className="grid h-6 w-6 shrink-0 place-items-center rounded-[7px] bg-white text-muted shadow-float ring-1 ring-black/[0.04]">
-              <FolderOpen className="h-3.5 w-3.5" />
-            </span>
+            <FolderOpen className="h-4 w-4 shrink-0 text-muted" />
             {workspaceName && (
               <>
                 <span className="shrink-0 text-[13px] text-muted">{workspaceName}</span>

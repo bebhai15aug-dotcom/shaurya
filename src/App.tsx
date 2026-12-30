@@ -314,6 +314,59 @@ export default function App() {
           const tab = createTab(current.path);
           setTabs([tab]);
           setActiveTabId(tab.id);
+        } else {
+          // Reopen the last project and its newest chat, the way a desktop app
+          // picks up where it left off.
+          const recent = savedProjects
+            .filter((project) => !project.archived)
+            .sort((left, right) => right.opened_at - left.opened_at)[0];
+          if (recent) {
+            try {
+              const info = await invoke<WorkspaceInfo>("open_project", { path: recent.path });
+              if (!alive) return;
+              setWorkspace(info);
+              setTree(info);
+              const latest = saved
+                .filter(
+                  (session) =>
+                    session.runs > 0 &&
+                    (session.main_root === recent.path || session.root === recent.path),
+                )
+                .sort((left, right) => right.updated_at - left.updated_at)[0];
+              let opened: AgentTab | null = null;
+              if (latest) {
+                try {
+                  const stored = await invoke<StoredSession>("load_session", { id: latest.id });
+                  let root = stored.root;
+                  let worktree = stored.worktree;
+                  try {
+                    await invoke<WorkspaceInfo>("get_tree", { root });
+                  } catch {
+                    root = stored.main_root;
+                    worktree = null;
+                  }
+                  opened = {
+                    id: stored.id,
+                    title: stored.title,
+                    createdAt: stored.created_at || Date.now(),
+                    root,
+                    mainRoot: stored.main_root,
+                    worktree,
+                    runs: (stored.runs ?? []).map((run) => ({ ...run, running: false })),
+                    runningId: null,
+                  };
+                } catch {
+                  opened = null;
+                }
+              }
+              if (!alive) return;
+              const tab = opened ?? createTab(info.path);
+              setTabs([tab]);
+              setActiveTabId(tab.id);
+            } catch {
+              // The folder is gone: the Projects page stays.
+            }
+          }
         }
         if (!hasReadyProvider(view)) {
           setShowSettings(true);
@@ -2143,7 +2196,6 @@ export default function App() {
     }
   }, [activeEditorTab, editorTabs]);
 
-  const activePlan = Boolean(planModes[activeTab?.id ?? ""]);
   const warning = expiryWarning(license?.license);
 
   if (!license) {
@@ -2175,14 +2227,8 @@ export default function App() {
         editorActive={Boolean(activeEditorKey)}
         terminalOpen={panelOpen && panelTab === "terminal"}
         panelOpen={panelOpen}
-        plan={activePlan}
         canIsolate={Boolean(mainGit?.is_repo)}
         merging={merging}
-        onPlanChange={(value) => {
-          const id = activeTab?.id;
-          if (!id) return;
-          setPlanModes((previous) => ({ ...previous, [id]: value }));
-        }}
         onCreateWorktree={() => void createWorktree()}
         onRemoveWorktree={() => void removeWorktree()}
         onMerge={() => void mergeWorktree()}

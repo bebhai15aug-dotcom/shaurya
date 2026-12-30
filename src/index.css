@@ -20,7 +20,7 @@
 
 :root {
   color-scheme: light;
-  --shell: #f2f0ed;
+  --shell: #e2e1e0;
   --canvas: #f7f6f4;
   --panel: #ffffff;
   --surface: #ffffff;
@@ -36,9 +36,9 @@
   --muted: #6e6e73;
   --faint: #8a8a90;
   --placeholder: #a2a2a8;
-  --accent: #e8752d;
-  --accent-hover: #f18745;
-  --accent-soft: #be5b18;
+  --accent: #de6f27;
+  --accent-hover: #ea8039;
+  --accent-soft: #b4551a;
   --on-accent: #ffffff;
   --danger: #d14343;
   --pop: 0 16px 44px rgba(31, 38, 66, 0.18), 0 2px 8px rgba(31, 38, 66, 0.08);
@@ -146,9 +146,9 @@ textarea {
   position: relative;
   isolation: isolate;
   background:
-    radial-gradient(130% 60% at 50% 118%, rgba(255, 255, 255, 0.98) 0%, rgba(255, 255, 255, 0) 62%),
-    radial-gradient(80% 45% at 8% 108%, rgba(255, 255, 255, 0.85) 0%, rgba(255, 255, 255, 0) 70%),
-    linear-gradient(180deg, #dde3f5 0%, #e5e9f6 38%, #edeff7 70%, #f3f3f6 100%);
+    radial-gradient(130% 60% at 50% 118%, rgba(255, 255, 255, 0.96) 0%, rgba(255, 255, 255, 0) 62%),
+    radial-gradient(80% 45% at 8% 108%, rgba(255, 255, 255, 0.8) 0%, rgba(255, 255, 255, 0) 70%),
+    linear-gradient(180deg, #d6def1 0%, #e0e6f1 34%, #e8ebf2 62%, #eef0f5 100%);
 }
 
 .fm-sky::before {
@@ -258,7 +258,7 @@ textarea {
 }
 
 .md {
-  color: var(--body);
+  color: #5d6472;
   font-size: 14px;
   line-height: 1.62;
 }

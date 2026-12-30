@@ -3,14 +3,18 @@ import type { ReactNode } from "react";
 import {
   Archive,
   ArchiveRestore,
+  Box,
   ChevronDown,
-  FolderOpen,
+  ChevronRight,
   FolderPlus,
-  MessageSquare,
+  Globe,
+  Laptop,
+  MessageCircle,
   MoreHorizontal,
   Pencil,
   Pin,
   PinOff,
+  Puzzle,
   RefreshCw,
   Search,
   Settings,
@@ -20,7 +24,6 @@ import {
 import type { AgentTab, Project, SessionSummary, WorkspaceInfo } from "../types";
 import type { ChatMeta } from "../lib/chatMeta";
 import { relativeTime } from "../lib/format";
-import { Logo } from "./Brand";
 
 interface SidebarProps {
   workspace: WorkspaceInfo | null;
@@ -56,6 +59,11 @@ interface ChatRow {
   pinned: boolean;
 }
 
+interface ProjectGroup {
+  project: Project;
+  threads: ChatRow[];
+}
+
 function RailButton({
   active,
   label,
@@ -74,35 +82,11 @@ function RailButton({
       title={label}
       aria-label={label}
       aria-pressed={active}
-      className={`focus-ring grid h-10 w-10 place-items-center rounded-full transition ${
-        active ? "bg-accent/10 text-accent" : "text-muted hover:bg-surface-2 hover:text-ink"
+      className={`focus-ring grid h-9 w-9 place-items-center rounded-full transition ${
+        active ? "text-accent" : "text-ink/70 hover:bg-black/[0.05] hover:text-ink"
       }`}
     >
       {children}
-    </button>
-  );
-}
-
-function ActionRow({
-  icon,
-  label,
-  onClick,
-  right,
-}: {
-  icon: ReactNode;
-  label: string;
-  onClick?: () => void;
-  right?: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="flex h-8 w-full items-center gap-2.5 rounded-[7px] px-2 text-left text-[13px] text-ink transition hover:bg-raised"
-    >
-      <span className="grid h-4 w-4 shrink-0 place-items-center text-muted">{icon}</span>
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-      {right}
     </button>
   );
 }
@@ -122,7 +106,7 @@ function MenuItem({
     <button
       type="button"
       onClick={onClick}
-      className={`flex h-7 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] transition hover:bg-raised ${
+      className={`flex h-8 w-full items-center gap-2 rounded-[8px] px-2 text-left text-[12px] transition hover:bg-surface-2 ${
         danger ? "text-danger" : "text-muted hover:text-ink"
       }`}
     >
@@ -132,12 +116,122 @@ function MenuItem({
   );
 }
 
+/// The glass of orange juice at the top of the sidebar.
+function GlassArt() {
+  return (
+    <svg viewBox="0 0 64 100" className="h-[80px] w-[52px] shrink-0" aria-hidden>
+      <path
+        d="M12 4 h40 l-5 82 a6 6 0 0 1 -6 6 h-18 a6 6 0 0 1 -6 -6 z"
+        fill="#ffffff"
+        stroke="#c9c5c1"
+        strokeWidth="2.5"
+      />
+      <path d="M15 30 h34 l-4 56 a4 4 0 0 1 -4 4 h-18 a4 4 0 0 1 -4 -4 z" fill="#e8752d" />
+      <path d="M15 30 h34 l-1 12 h-32 z" fill="#f08a45" opacity="0.6" />
+      <rect x="21" y="36" width="12" height="12" rx="3" fill="#f8c79f" opacity="0.85" />
+      <rect x="34" y="40" width="12" height="12" rx="3" fill="#fad4b3" opacity="0.8" />
+      <path
+        d="M13 24 q5 -8 11 -2 q5 -7 11 -1 q6 -6 12 2 q1 4 -2 6 h-30 q-3 -1 -2 -5 z"
+        fill="#f9e8c8"
+      />
+    </svg>
+  );
+}
+
+/// The winter field under the chat: hills, a barn, a tree and the cow.
+export function WinterScene() {
+  const ornaments = [
+    [30, 40, "#f4d06f"],
+    [18, 62, "#e05a4f"],
+    [44, 66, "#6fb1e0"],
+    [28, 84, "#f4d06f"],
+    [12, 100, "#e05a4f"],
+    [48, 104, "#9ad0a4"],
+    [30, 116, "#f4d06f"],
+    [8, 126, "#e05a4f"],
+    [52, 132, "#6fb1e0"],
+  ] as const;
+  return (
+    <div
+      className="pointer-events-none absolute inset-x-0 bottom-0 z-0 h-[320px] overflow-hidden"
+      aria-hidden
+    >
+      <svg viewBox="0 0 1200 320" preserveAspectRatio="xMidYMax slice" className="h-full w-full">
+        <path
+          d="M0 205 Q150 175 300 200 T600 204 T900 196 T1200 208 V320 H0 Z"
+          fill="#dfe3ef"
+          opacity="0.85"
+        />
+        <path d="M0 244 Q200 222 420 246 T800 244 T1200 250 V320 H0 Z" fill="#e9ecf4" />
+        <path d="M0 278 Q300 264 600 280 T1200 274 V320 H0 Z" fill="#f5f6fa" />
+        {/* barn */}
+        <g transform="translate(196 186)" opacity="0.9">
+          <rect x="0" y="24" width="44" height="34" fill="#ecd3c4" />
+          <path d="M-6 26 L22 0 L50 26 Z" fill="#d99a80" />
+          <rect x="17" y="40" width="10" height="18" fill="#c08a72" />
+          <rect x="31" y="32" width="8" height="8" fill="#f7ece4" />
+        </g>
+        {/* tree */}
+        <g transform="translate(392 118)">
+          <rect x="24" y="150" width="10" height="18" fill="#8b6a52" />
+          <polygon points="29,0 10,46 48,46" fill="#7fae8f" />
+          <polygon points="29,28 0,92 58,92" fill="#6f9f82" />
+          <polygon points="29,58 -12,148 70,148" fill="#5f8f74" />
+          {ornaments.map(([x, y, fill], index) => (
+            <circle key={index} cx={x + 2} cy={y + 8} r="3.4" fill={fill} />
+          ))}
+          <polygon points="29,-8 35,2 23,2" fill="#f4d06f" />
+        </g>
+        {/* cow */}
+        <g transform="translate(556 196)">
+          <ellipse
+            cx="58"
+            cy="40"
+            rx="52"
+            ry="30"
+            fill="#f6f7f9"
+            stroke="#d7dae1"
+            strokeWidth="1.5"
+          />
+          <ellipse cx="40" cy="30" rx="14" ry="9" fill="#9aa1ab" />
+          <ellipse cx="80" cy="50" rx="12" ry="7" fill="#9aa1ab" />
+          <rect x="18" y="62" width="10" height="28" rx="4" fill="#eef0f4" stroke="#d7dae1" />
+          <rect x="36" y="66" width="10" height="26" rx="4" fill="#9aa1ab" />
+          <rect x="70" y="66" width="10" height="26" rx="4" fill="#eef0f4" stroke="#d7dae1" />
+          <rect x="88" y="62" width="10" height="28" rx="4" fill="#9aa1ab" />
+          <ellipse
+            cx="112"
+            cy="22"
+            rx="20"
+            ry="18"
+            fill="#f6f7f9"
+            stroke="#d7dae1"
+            strokeWidth="1.5"
+          />
+          <ellipse cx="126" cy="30" rx="10" ry="9" fill="#f2c9c1" />
+          <circle cx="118" cy="18" r="2.6" fill="#2b2b2e" />
+          <path d="M100 10 Q114 -22 132 8 Z" fill="#d9463c" />
+          <circle cx="133" cy="7" r="4.5" fill="#ffffff" />
+          <path d="M98 36 q14 10 26 0 l2 10 q-15 9 -30 0 z" fill="#d9463c" />
+        </g>
+        {/* grass */}
+        <g stroke="#c9cfd8" strokeWidth="2" fill="none" opacity="0.7">
+          <path d="M120 268 l4 -10 M126 268 l0 -12 M132 268 l-4 -10" />
+          <path d="M300 288 l4 -10 M306 288 l0 -12 M312 288 l-4 -10" />
+          <path d="M770 282 l4 -10 M776 282 l0 -12 M782 282 l-4 -10" />
+          <path d="M960 270 l4 -10 M966 270 l0 -12 M972 270 l-4 -10" />
+          <path d="M1080 288 l4 -10 M1086 288 l0 -12 M1092 288 l-4 -10" />
+        </g>
+      </svg>
+    </div>
+  );
+}
+
 export function Sidebar({
   workspace,
   projects,
   sessions,
   openTabs,
-  activeSessionIds,
   activeId,
   chatMeta,
   clientName,
@@ -160,6 +254,7 @@ export function Sidebar({
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; value: string } | null>(null);
   const [showArchived, setShowArchived] = useState(false);
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -172,68 +267,103 @@ export function Sidebar({
     if (searchOpen) searchRef.current?.focus();
   }, [searchOpen]);
 
-  const rows = useMemo(() => {
-    if (!workspace) return [] as ChatRow[];
-    const map = new Map<string, ChatRow>();
-    for (const session of sessions) {
-      if (session.runs === 0) continue;
-      if (session.main_root !== workspace.path && session.root !== workspace.path) continue;
-      map.set(session.id, {
-        id: session.id,
-        title: chatMeta[session.id]?.title ?? session.title,
-        updatedAt: session.updated_at,
-        turns: session.runs,
-        tokens: session.tokens,
-        draft: false,
-        pinned: Boolean(chatMeta[session.id]?.pinned),
-      });
-    }
-    for (const tab of openTabs) {
-      if (tab.mainRoot !== workspace.path) continue;
-      if (tab.runs.length === 0 && !tab.runningId) continue;
-      const existing = map.get(tab.id);
-      const title = chatMeta[tab.id]?.title ?? tab.title;
-      if (existing) {
-        existing.title = title;
-        existing.turns = Math.max(existing.turns, tab.runs.length);
-        existing.pinned = Boolean(chatMeta[tab.id]?.pinned);
-      } else {
-        map.set(tab.id, {
-          id: tab.id,
-          title,
-          updatedAt: tab.createdAt,
-          turns: tab.runs.length,
-          tokens: 0,
-          draft: true,
-          pinned: Boolean(chatMeta[tab.id]?.pinned),
+  const groups = useMemo<ProjectGroup[]>(() => {
+    const threadsFor = (path: string): ChatRow[] => {
+      const map = new Map<string, ChatRow>();
+      for (const session of sessions) {
+        if (session.runs === 0) continue;
+        if (session.main_root !== path && session.root !== path) continue;
+        if (chatMeta[session.id]?.archived) continue;
+        map.set(session.id, {
+          id: session.id,
+          title: chatMeta[session.id]?.title ?? session.title,
+          updatedAt: session.updated_at,
+          turns: session.runs,
+          tokens: session.tokens,
+          draft: false,
+          pinned: Boolean(chatMeta[session.id]?.pinned),
         });
       }
+      for (const tab of openTabs) {
+        if (tab.mainRoot !== path) continue;
+        if (tab.runs.length === 0 && !tab.runningId) continue;
+        const existing = map.get(tab.id);
+        const title = chatMeta[tab.id]?.title ?? tab.title;
+        if (existing) {
+          existing.title = title;
+          existing.turns = Math.max(existing.turns, tab.runs.length);
+          existing.pinned = Boolean(chatMeta[tab.id]?.pinned);
+        } else if (!chatMeta[tab.id]?.archived) {
+          map.set(tab.id, {
+            id: tab.id,
+            title,
+            updatedAt: tab.createdAt,
+            turns: tab.runs.length,
+            tokens: 0,
+            draft: true,
+            pinned: Boolean(chatMeta[tab.id]?.pinned),
+          });
+        }
+      }
+      return [...map.values()].sort((left, right) => {
+        if (left.pinned !== right.pinned) return left.pinned ? -1 : 1;
+        return right.updatedAt - left.updatedAt;
+      });
+    };
+
+    const list: ProjectGroup[] = [];
+    const seen = new Set<string>();
+    if (workspace && !projects.some((project) => project.path === workspace.path)) {
+      seen.add(workspace.path);
+      list.push({
+        project: {
+          name: workspace.name,
+          path: workspace.path,
+          added_at: 0,
+          opened_at: Date.now(),
+          archived: false,
+        },
+        threads: threadsFor(workspace.path),
+      });
     }
-    return [...map.values()].sort((left, right) => {
-      if (left.pinned !== right.pinned) return left.pinned ? -1 : 1;
-      return right.updatedAt - left.updatedAt;
-    });
-  }, [sessions, openTabs, workspace, chatMeta]);
+    for (const project of projects
+      .filter((project) => !project.archived)
+      .sort((left, right) => right.opened_at - left.opened_at)) {
+      if (seen.has(project.path)) continue;
+      seen.add(project.path);
+      list.push({ project, threads: threadsFor(project.path) });
+    }
+    return list;
+  }, [projects, workspace, sessions, openTabs, chatMeta]);
 
   const needle = query.trim().toLowerCase();
-  const activeRows = rows.filter(
-    (row) =>
-      !chatMeta[row.id]?.archived &&
-      (!needle || row.title.toLowerCase().includes(needle)),
-  );
-  const archivedRows = rows.filter((row) => chatMeta[row.id]?.archived);
+  const visibleGroups = groups
+    .map((group) => ({
+      ...group,
+      threads: needle
+        ? group.threads.filter((row) => row.title.toLowerCase().includes(needle))
+        : group.threads,
+    }))
+    .filter(
+      (group) =>
+        !needle ||
+        group.threads.length > 0 ||
+        group.project.name.toLowerCase().includes(needle),
+    );
 
-  const otherProjects = useMemo(
-    () =>
-      projects
-        .filter((project) => !project.archived && project.path !== workspace?.path)
-        .sort((left, right) => right.opened_at - left.opened_at),
-    [projects, workspace],
-  );
+  const archivedRows = useMemo(() => {
+    const rows: ChatRow[] = [];
+    for (const group of groups) {
+      for (const row of group.threads) {
+        if (chatMeta[row.id]?.archived) rows.push(row);
+      }
+    }
+    return rows;
+  }, [groups, chatMeta]);
 
-  const archivedProjects = projects.filter((project) => project.archived);
+  const allThreads = groups.reduce((sum, group) => sum + group.threads.length, 0);
   const workingCount = openTabs.filter((tab) => tab.runningId).length;
-  const settledCount = rows.length;
+  const greeting = (clientName.trim() || "there").split(" ")[0];
 
   const commitRename = () => {
     if (!renaming) return;
@@ -241,24 +371,153 @@ export function Sidebar({
     setRenaming(null);
   };
 
+  const threadRow = (row: ChatRow) => {
+    const active = row.id === activeId;
+    const isRenaming = renaming?.id === row.id;
+    return (
+      <div key={row.id} className="group relative">
+        {isRenaming ? (
+          <input
+            autoFocus
+            value={renaming.value}
+            onChange={(event) => setRenaming({ id: row.id, value: event.target.value })}
+            onBlur={commitRename}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") commitRename();
+              if (event.key === "Escape") setRenaming(null);
+            }}
+            className="h-9 w-full rounded-full border border-accent/60 bg-white px-4 text-[14px] text-ink outline-none"
+          />
+        ) : (
+          <button
+            type="button"
+            onClick={() => onOpenSession(row.id)}
+            title={row.title}
+            style={
+              active
+                ? {
+                    backgroundImage:
+                      "radial-gradient(120% 140% at 50% 0%, rgba(232,117,45,0.22) 0%, rgba(255,255,255,0) 62%)",
+                  }
+                : undefined
+            }
+            className={`flex h-9 w-full items-center gap-1.5 px-4 text-left text-[14px] transition ${
+              active
+                ? "rounded-full bg-white font-medium text-ink shadow-[0_2px_14px_rgba(221,110,40,0.25)] ring-[1.5px] ring-accent"
+                : "rounded-full text-ink hover:bg-white/70"
+            }`}
+          >
+            {row.pinned && <Pin className="h-3 w-3 shrink-0 text-faint" />}
+            <span className="min-w-0 flex-1 truncate">{row.title}</span>
+            <span className="shrink-0 text-[11px] text-faint">
+              {relativeTime(row.updatedAt)}
+            </span>
+          </button>
+        )}
+        {!isRenaming && (
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              window.dispatchEvent(new CustomEvent("shaurya:dismiss-menus"));
+              setMenuFor((value) => (value === row.id ? null : row.id));
+            }}
+            title="Chat actions"
+            aria-label="Chat actions"
+            className="absolute right-1 top-1/2 hidden h-6 w-6 -translate-y-1/2 place-items-center rounded-full text-faint transition hover:bg-black/[0.06] hover:text-ink group-hover:grid"
+          >
+            <MoreHorizontal className="h-3.5 w-3.5" />
+          </button>
+        )}
+        {menuFor === row.id && (
+          <>
+            <div className="fixed inset-0 z-30" onClick={() => setMenuFor(null)} />
+            <div className="slide-up absolute right-1 top-[calc(100%+2px)] z-40 w-[188px] rounded-[12px] border border-line bg-panel p-1 shadow-pop">
+              <MenuItem
+                icon={<Pencil className="h-3 w-3" />}
+                label="Rename"
+                onClick={() => {
+                  setMenuFor(null);
+                  setRenaming({ id: row.id, value: row.title });
+                }}
+              />
+              <MenuItem
+                icon={
+                  chatMeta[row.id]?.pinned ? (
+                    <PinOff className="h-3 w-3" />
+                  ) : (
+                    <Pin className="h-3 w-3" />
+                  )
+                }
+                label={chatMeta[row.id]?.pinned ? "Unpin" : "Pin"}
+                onClick={() => {
+                  setMenuFor(null);
+                  onPinChat(row.id, !chatMeta[row.id]?.pinned);
+                }}
+              />
+              <MenuItem
+                icon={<MessageCircle className="h-3 w-3" />}
+                label="Fork chat"
+                onClick={() => {
+                  setMenuFor(null);
+                  onForkChat(row.id);
+                }}
+              />
+              <MenuItem
+                icon={<Archive className="h-3 w-3" />}
+                label="Archive"
+                onClick={() => {
+                  setMenuFor(null);
+                  onArchiveChat(row.id, true);
+                }}
+              />
+              <MenuItem
+                icon={<Trash2 className="h-3 w-3" />}
+                label="Delete"
+                danger
+                onClick={() => {
+                  setMenuFor(null);
+                  onDeleteSession(row.id);
+                }}
+              />
+            </div>
+          </>
+        )}
+      </div>
+    );
+  };
+
   return (
-    <aside className="flex min-h-0 shrink-0">
-      <nav className="flex w-[60px] shrink-0 flex-col items-center gap-1.5 bg-shell px-2 py-2">
-        <div className="flex flex-col items-center gap-1 rounded-full bg-white px-1.5 py-2 shadow-float ring-1 ring-black/[0.04]">
-          <RailButton active label="Chats" onClick={() => undefined}>
-            <Logo className="h-[18px] w-[18px] text-accent" />
+    <aside className="flex min-h-0 shrink-0 gap-1.5 pb-2 pl-1.5">
+      <nav className="flex w-[52px] shrink-0 flex-col items-center gap-2 bg-transparent py-1">
+        <button
+          type="button"
+          onClick={onNewChat}
+          title="New chat"
+          aria-label="New chat"
+          className="focus-ring grid h-9 w-9 place-items-center rounded-full bg-accent text-white shadow-glow transition hover:bg-accentHover"
+        >
+          <SquarePen className="h-4 w-4" />
+        </button>
+        <div className="flex flex-col items-center gap-1 rounded-full bg-white px-1 py-2 shadow-float ring-1 ring-black/[0.04]">
+          <RailButton active label="Chats" onClick={onNewChat}>
+            <MessageCircle className="h-[19px] w-[19px]" />
           </RailButton>
           <RailButton active={false} label="Files panel" onClick={onOpenFiles}>
-            <FolderOpen className="h-[18px] w-[18px]" />
+            <Puzzle className="h-[19px] w-[19px]" />
           </RailButton>
           <RailButton active={false} label="New project" onClick={onOpenFolder}>
-            <FolderPlus className="h-[18px] w-[18px]" />
+            <Box className="h-[19px] w-[19px]" />
           </RailButton>
-          <RailButton active={false} label="Search" onClick={() => setSearchOpen(true)}>
-            <MessageSquare className="h-[18px] w-[18px]" />
+          <RailButton
+            active={false}
+            label="Search"
+            onClick={() => setSearchOpen((value) => !value)}
+          >
+            <Globe className="h-[19px] w-[19px]" />
           </RailButton>
         </div>
-        <div className="mt-auto flex flex-col items-center gap-1 rounded-full bg-white px-1.5 py-2 shadow-float ring-1 ring-black/[0.04]">
+        <div className="mt-auto flex flex-col items-center gap-1 rounded-full bg-white px-1 py-2 shadow-float ring-1 ring-black/[0.04]">
           <RailButton active={false} label="Settings" onClick={onOpenSettings}>
             <Settings className="h-[18px] w-[18px]" />
           </RailButton>
@@ -267,26 +526,25 @@ export function Sidebar({
             onClick={onOpenLicense}
             title="License details"
             aria-label="License details"
-            className="focus-ring grid h-9 w-9 place-items-center rounded-full bg-accent text-[12px] font-semibold text-white shadow-glow transition hover:bg-accentHover"
+            className="focus-ring grid h-8 w-8 place-items-center rounded-full bg-accent text-[12px] font-semibold text-white shadow-glow transition hover:bg-accentHover"
           >
             {(clientName.trim() || "S").slice(0, 1).toUpperCase()}
           </button>
         </div>
       </nav>
 
-      <div className="flex w-[262px] shrink-0 flex-col bg-shell">
-        <div className="shrink-0 px-2 pb-1 pt-2">
-          <ActionRow icon={<SquarePen className="h-[15px] w-[15px]" />} label="New chat" onClick={onNewChat} />
-          <ActionRow icon={<FolderPlus className="h-[15px] w-[15px]" />} label="New project" onClick={onOpenFolder} />
-          <ActionRow
-            icon={<Search className="h-[15px] w-[15px]" />}
-            label="Search"
-            onClick={() => setSearchOpen((value) => !value)}
-          />
+      <div className="flex w-[300px] shrink-0 flex-col rounded-[20px] bg-[#F1F0EF] shadow-[0_1px_3px_rgba(30,30,40,0.08)]">
+        <div className="flex shrink-0 items-center gap-1 px-4 pb-2 pt-4">
+          <GlassArt />
+          <h1 className="min-w-0 truncate text-[30px] font-bold leading-none tracking-[-0.02em] text-ink">
+            Hello, {greeting}
+          </h1>
+        </div>
 
+        <div className="shrink-0 px-3 pb-1">
           {searchOpen && (
-            <div className="relative mt-1 px-0.5 pb-1">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
+            <div className="relative mb-1.5">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
               <input
                 ref={searchRef}
                 value={query}
@@ -299,286 +557,127 @@ export function Sidebar({
                 }}
                 placeholder="Search chats"
                 spellCheck={false}
-                className="focus-ring h-8 w-full rounded-lg border border-line bg-panel pl-8 pr-2 text-[12px] text-ink outline-none placeholder:text-placeholder focus:border-lineStrong"
+                className="focus-ring h-8 w-full rounded-full border border-line bg-white/80 pl-8 pr-3 text-[12px] text-ink outline-none placeholder:text-placeholder focus:border-accent/50"
               />
             </div>
           )}
         </div>
 
-        <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-2 pb-2">
-          {!workspace ? (
-            <div className="px-2 pt-2">
-              <div className="pb-1 text-[11px] font-medium text-faint">Projects</div>
-              {projects.filter((project) => !project.archived).length === 0 && (
-                <p className="px-1.5 py-2 text-[12px] leading-relaxed text-faint">
-                  No projects yet. Add a folder to start.
-                </p>
-              )}
-              {projects
-                .filter((project) => !project.archived)
-                .sort((left, right) => right.opened_at - left.opened_at)
-                .map((project) => (
-                  <button
-                    key={project.path}
-                    type="button"
-                    onClick={() => onOpenProject(project.path)}
-                    title={project.path}
-                    className="flex h-11 w-full items-center gap-2.5 rounded-[12px] px-2 text-left text-[13px] font-semibold text-ink transition hover:bg-raised"
-                  >
-                    <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[10px] bg-raised text-muted">
-                      <FolderOpen className="h-4 w-4" />
-                    </span>
-                    <span className="truncate">{project.name}</span>
-                    <span className="ml-auto shrink-0 text-[11px] text-faint">
-                      {relativeTime(project.opened_at)}
-                    </span>
-                  </button>
-                ))}
-            </div>
-          ) : (
-            <>
-              <div className="group flex items-center gap-2 px-2 pb-2 pt-2">
-                <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[10px] bg-raised text-muted">
-                  <FolderOpen className="h-4 w-4" />
-                </span>
-                <span className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink">
-                  {workspace.name}
-                </span>
-                {needle && (
-                  <span className="text-[11px] text-faint">{activeRows.length}</span>
-                )}
+        <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-3 pb-2">
+          {visibleGroups.length === 0 && (
+            <p className="px-2 py-3 text-[12px] leading-relaxed text-faint">
+              {needle ? "No chats match." : "No projects yet. Add a folder to start."}
+            </p>
+          )}
+          {visibleGroups.map((group) => {
+            const isCollapsed = !needle && collapsed[group.project.path];
+            const isCurrent = workspace?.path === group.project.path;
+            return (
+              <div key={group.project.path} className="pb-1.5">
                 <button
                   type="button"
-                  onClick={onRefreshSessions}
-                  title="Refresh chats"
-                  aria-label="Refresh chats"
-                  className="grid h-5 w-5 place-items-center rounded-md text-faint opacity-0 transition hover:bg-raised hover:text-ink group-hover:opacity-100"
+                  onClick={() => {
+                    if (needle) return;
+                    setCollapsed((previous) => ({
+                      ...previous,
+                      [group.project.path]: !previous[group.project.path],
+                    }));
+                    if (!isCurrent) onOpenProject(group.project.path);
+                  }}
+                  title={group.project.path}
+                  className="group flex h-11 w-full items-center gap-2.5 rounded-[12px] px-2 text-left transition hover:bg-black/[0.035]"
                 >
-                  <RefreshCw className="h-3 w-3" />
+                  <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[10px] bg-[#E5E3E1] text-[#6E6E73]">
+                    <Laptop className="h-4 w-4" />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[15px] font-semibold text-ink">
+                    {group.project.name}
+                  </span>
+                  {isCollapsed ? (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-faint" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-faint" />
+                  )}
                 </button>
+                {!isCollapsed && (
+                  <div className="mt-0.5 space-y-1 pl-1">
+                    {group.threads.length === 0 ? (
+                      <p className="px-4 py-1.5 text-[12px] text-faint">No chats yet.</p>
+                    ) : (
+                      group.threads.map(threadRow)
+                    )}
+                  </div>
+                )}
               </div>
+            );
+          })}
 
-              {activeRows.length === 0 && (
-                <p className="px-2 py-2 text-[12px] leading-relaxed text-faint">
-                  {needle ? "No chats match." : "No chats yet. Start a new chat."}
-                </p>
-              )}
-
-              {activeRows.map((row) => {
-                const active = row.id === activeId;
-                const isRenaming = renaming?.id === row.id;
-                const open = activeSessionIds.includes(row.id);
-                return (
+          {archivedRows.length > 0 && (
+            <div className="mt-1">
+              <button
+                type="button"
+                onClick={() => setShowArchived((value) => !value)}
+                className="flex h-8 w-full items-center gap-2 rounded-full px-3 text-left text-[12px] text-muted transition hover:bg-black/[0.04] hover:text-ink"
+              >
+                <Archive className="h-3 w-3" />
+                Archived ({archivedRows.length})
+              </button>
+              {showArchived &&
+                archivedRows.map((row) => (
                   <div
                     key={row.id}
-                    className={`group relative flex h-9 items-center rounded-full pr-2 transition ${
-                      active
-                        ? "bg-white shadow-glow ring-1 ring-accent/70"
-                        : "hover:bg-raised"
-                    }`}
+                    className="flex h-8 items-center gap-1 px-3 hover:bg-black/[0.04]"
                   >
-                    {isRenaming ? (
-                      <input
-                        autoFocus
-                        value={renaming.value}
-                        onChange={(event) =>
-                          setRenaming({ id: row.id, value: event.target.value })
-                        }
-                        onBlur={commitRename}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") commitRename();
-                          if (event.key === "Escape") setRenaming(null);
-                        }}
-                        className="mx-1 h-6 min-w-0 flex-1 rounded-md border border-lineStrong bg-panel px-1.5 text-[12px] text-ink outline-none"
-                      />
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => onOpenSession(row.id)}
-                        className="flex min-w-0 flex-1 items-center gap-1.5 px-3.5 text-left text-[13px] text-ink"
-                        title={row.title}
-                      >
-                        {row.pinned && <Pin className="h-3 w-3 shrink-0 text-faint" />}
-                        {open && (
-                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-                        )}
-                        <span className="min-w-0 flex-1 truncate">{row.title}</span>
-                        <span className="shrink-0 text-[11px] text-faint">
-                          {relativeTime(row.updatedAt)}
-                        </span>
-                      </button>
-                    )}
-
-                    {!isRenaming && (
-                      <button
-                        type="button"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          window.dispatchEvent(new CustomEvent("shaurya:dismiss-menus"));
-                          setMenuFor((value) => (value === row.id ? null : row.id));
-                        }}
-                        title="Chat actions"
-                        aria-label="Chat actions"
-                        className="grid h-5 w-5 shrink-0 place-items-center rounded-md text-faint opacity-0 transition hover:bg-hover hover:text-ink group-hover:opacity-100"
-                      >
-                        <MoreHorizontal className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-
-                    {menuFor === row.id && (
-                      <>
-                        <div
-                          className="fixed inset-0 z-30"
-                          onClick={() => setMenuFor(null)}
-                        />
-                        <div className="slide-up absolute right-1 top-[calc(100%+2px)] z-40 w-[188px] rounded-[10px] border border-line bg-panel p-1 shadow-pop">
-                          <MenuItem
-                            icon={<Pencil className="h-3 w-3" />}
-                            label="Rename"
-                            onClick={() => {
-                              setMenuFor(null);
-                              setRenaming({ id: row.id, value: row.title });
-                            }}
-                          />
-                          <MenuItem
-                            icon={
-                              chatMeta[row.id]?.pinned ? (
-                                <PinOff className="h-3 w-3" />
-                              ) : (
-                                <Pin className="h-3 w-3" />
-                              )
-                            }
-                            label={chatMeta[row.id]?.pinned ? "Unpin" : "Pin"}
-                            onClick={() => {
-                              setMenuFor(null);
-                              onPinChat(row.id, !chatMeta[row.id]?.pinned);
-                            }}
-                          />
-                          <MenuItem
-                            icon={<MessageSquare className="h-3 w-3" />}
-                            label="Fork chat"
-                            onClick={() => {
-                              setMenuFor(null);
-                              onForkChat(row.id);
-                            }}
-                          />
-                          <MenuItem
-                            icon={<Archive className="h-3 w-3" />}
-                            label="Archive"
-                            onClick={() => {
-                              setMenuFor(null);
-                              onArchiveChat(row.id, true);
-                            }}
-                          />
-                          <MenuItem
-                            icon={<Trash2 className="h-3 w-3" />}
-                            label="Delete"
-                            danger
-                            onClick={() => {
-                              setMenuFor(null);
-                              onDeleteSession(row.id);
-                            }}
-                          />
-                        </div>
-                      </>
-                    )}
-                  </div>
-                );
-              })}
-
-              {otherProjects.length > 0 && (
-                <>
-                  <div className="px-2 pb-1 pt-4 text-[11px] font-medium text-faint">
-                    Projects
-                  </div>
-                  {otherProjects.map((project) => (
                     <button
-                      key={project.path}
                       type="button"
-                      onClick={() => onOpenProject(project.path)}
-                      className="flex h-8 w-full items-center gap-2 rounded-[7px] px-2 text-left text-[13px] text-muted transition hover:bg-raised hover:text-ink"
-                      title={project.path}
+                      onClick={() => onOpenSession(row.id)}
+                      className="min-w-0 flex-1 truncate text-left text-[13px] text-muted hover:text-ink"
+                      title={row.title}
                     >
-                      <FolderOpen className="h-3.5 w-3.5 shrink-0 text-faint" />
-                      <span className="truncate">{project.name}</span>
-                      <span className="ml-auto shrink-0 text-[11px] text-faint">
-                        {relativeTime(project.opened_at)}
-                      </span>
+                      {row.title}
                     </button>
-                  ))}
-                </>
-              )}
-
-              {archivedRows.length > 0 && (
-                <div className="mt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowArchived((value) => !value)}
-                    className="flex h-7 w-full items-center gap-1.5 rounded-[7px] px-2 text-left text-[12px] text-muted transition hover:bg-raised hover:text-ink"
-                  >
-                    <Archive className="h-3 w-3" />
-                    Archived ({archivedRows.length})
-                  </button>
-                  {showArchived &&
-                    archivedRows.map((row) => (
-                      <div
-                        key={row.id}
-                        className="group flex h-8 items-center gap-1 rounded-[7px] px-2 hover:bg-raised"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => onOpenSession(row.id)}
-                          className="min-w-0 flex-1 truncate text-left text-[13px] text-muted hover:text-ink"
-                          title={row.title}
-                        >
-                          {row.title}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onArchiveChat(row.id, false)}
-                          className="grid h-5 w-5 shrink-0 place-items-center rounded-md text-faint hover:bg-hover hover:text-ink"
-                          title="Restore chat"
-                        >
-                          <ArchiveRestore className="h-3 w-3" />
-                        </button>
-                      </div>
-                    ))}
-                </div>
-              )}
-
-              {archivedProjects.length > 0 && (
-                <div className="px-2 pt-3 text-[11px] leading-relaxed text-faint">
-                  {archivedProjects.length} archived project
-                  {archivedProjects.length === 1 ? "" : "s"}. Open Projects in the top bar to
-                  restore.
-                </div>
-              )}
-            </>
+                    <button
+                      type="button"
+                      onClick={() => onArchiveChat(row.id, false)}
+                      className="grid h-5 w-5 shrink-0 place-items-center rounded-md text-faint hover:bg-black/[0.06] hover:text-ink"
+                      title="Restore chat"
+                    >
+                      <ArchiveRestore className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+            </div>
           )}
         </div>
 
-        <div className="shrink-0 px-2 pb-2 pt-2">
-          <div className="mb-2 space-y-1">
-            <div className="flex h-8 items-center gap-2 px-2 text-[13px] font-medium text-ink">
-              <span>Working</span>
-              <ChevronDown className="h-3 w-3 text-faint" />
+        <div className="shrink-0 px-3 pb-3 pt-1">
+          <div className="flex items-center gap-3 px-2 pb-2 text-[12px] text-muted">
+            <span className="flex items-center gap-1.5">
+              Working
               <span className="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-accent px-1 text-[10px] font-semibold leading-none text-white">
                 {workingCount}
               </span>
-            </div>
-            <div className="flex h-8 items-center gap-2 px-2 text-[13px] font-medium text-ink">
-              <span>Settled</span>
-              <ChevronDown className="h-3 w-3 text-faint" />
+            </span>
+            <span className="flex items-center gap-1.5">
+              Settled
               <span className="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-accent px-1 text-[10px] font-semibold leading-none text-white">
-                {settledCount}
+                {allThreads}
               </span>
-            </div>
+            </span>
+            <button
+              type="button"
+              onClick={onRefreshSessions}
+              title="Refresh chats"
+              aria-label="Refresh chats"
+              className="ml-auto grid h-6 w-6 place-items-center rounded-full text-faint transition hover:bg-black/[0.06] hover:text-ink"
+            >
+              <RefreshCw className="h-3 w-3" />
+            </button>
           </div>
-
           <button
             type="button"
             onClick={onOpenFolder}
-            className="focus-ring flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-accent px-3 text-[13px] font-medium text-white shadow-card transition hover:bg-accentHover"
+            className="focus-ring flex h-10 w-full items-center justify-center gap-2 rounded-[14px] bg-accent px-3 text-[13px] font-semibold text-white shadow-glow transition hover:bg-accentHover"
           >
             <FolderPlus className="h-4 w-4" />
             Open project

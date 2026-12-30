@@ -9,17 +9,14 @@ import {
   Command,
   Eye,
   FileCode2,
-  FilePlus2,
-  FileSearch,
   FileText,
   FolderOpen,
+  Hand,
   ListChecks,
   Plus,
   Loader2,
   MessageSquare,
-  Pencil,
   ScrollText,
-  Search,
   Send,
   Settings2,
   Sparkles,
@@ -27,7 +24,6 @@ import {
   Target,
   Terminal,
   Undo2,
-  Wrench,
   X,
 } from "lucide-react";
 import type {
@@ -44,6 +40,7 @@ import { SPECIALIST_LABEL, TOOL_LABEL, contextFill, formatTokens, toolTarget } f
 import { activeProvider, modelLabel, modelSeesImages, providerReady } from "../lib/providers";
 import { SLASH_COMMANDS, findSlashCommand } from "../lib/slash";
 import { DiffBlock } from "./DiffBlock";
+import { WinterScene } from "./Sidebar";
 import { Markdown } from "./Markdown";
 import { Logo } from "./Brand";
 
@@ -92,55 +89,21 @@ interface Suggestion {
   insert: string;
 }
 
-function toolGlyph(name: string) {
-  const className = "h-3.5 w-3.5";
-  switch (name) {
-    case "list_files":
-      return <FileSearch className={className} />;
-    case "read_file":
-    case "read_files":
-      return <FileText className={className} />;
-    case "edit_file":
-      return <Pencil className={className} />;
-    case "write_file":
-      return <FilePlus2 className={className} />;
-    case "search_code":
-    case "glob":
-      return <Search className={className} />;
-    case "list_directory":
-      return <FolderOpen className={className} />;
-    case "read_tool_output":
-      return <ScrollText className={className} />;
-    case "write_todos":
-    case "freepi_plan":
-      return <ListChecks className={className} />;
-    case "run_terminal_command":
-      return <Terminal className={className} />;
-    case "create_artifact":
-      return <FileText className={className} />;
-    case "spawn_subagent":
-      return <Sparkles className={className} />;
-    case "ask_user":
-      return <MessageSquare className={className} />;
-    default:
-      return <Wrench className={className} />;
-  }
-}
 
 function StepRow({ item }: { item: Extract<ChatItem, { kind: "step" }> }) {
   const label = SPECIALIST_LABEL[item.specialist] ?? item.specialist;
   const finished = item.status === "finished";
   return (
-    <div className="flex min-h-[26px] items-center gap-2 rounded-lg px-1.5 text-[11px] text-muted">
-      <span className={`grid h-5 w-5 place-items-center rounded-lg ${finished ? "text-ok/80" : "text-accent"}`}>
+    <div className="flex min-h-[30px] items-center gap-2 px-1 text-[13px] text-muted">
+      <span className="grid h-6 w-6 shrink-0 place-items-center">
         {finished ? (
-          <Check className="h-3 w-3" />
+          <Check className="h-3.5 w-3.5 text-muted/70" />
         ) : (
-          <Loader2 className="h-3 w-3 animate-spin" />
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
         )}
       </span>
-      <span className={finished ? "text-muted" : "text-ink/80"}>{label}</span>
-      {item.detail && <span className="truncate text-[11px] text-faint">· {item.detail}</span>}
+      <span className={finished ? "text-muted" : "font-medium text-ink/75"}>{label}</span>
+      {item.detail && <span className="truncate text-[12px] text-faint">· {item.detail}</span>}
     </div>
   );
 }
@@ -193,43 +156,40 @@ function ToolItemView({
   const failed = item.ok === false;
 
   return (
-    <div className="overflow-hidden rounded-[10px] border border-line bg-panel">
+    <div className="py-0.5">
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
-        className="flex h-[32px] w-full items-center gap-2 px-2.5 text-left transition hover:bg-surface-2"
+        className="group flex h-7 w-full items-center gap-1.5 rounded-full px-1.5 text-left transition hover:bg-white/50"
       >
         <span
-          className={`grid h-5 w-5 shrink-0 place-items-center rounded-lg ${
-            item.pending
-              ? "text-accent"
-              : failed
-                ? "text-danger"
-                : "text-ok/75"
+          className={`grid h-4 w-4 shrink-0 place-items-center ${
+            item.pending ? "text-accent" : failed ? "text-danger" : "text-muted/70"
           }`}
         >
           {item.pending ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <Loader2 className="h-3 w-3 animate-spin" />
           ) : failed ? (
-            <X className="h-3.5 w-3.5" />
+            <X className="h-3 w-3" />
           ) : (
-            <Check className="h-3.5 w-3.5" />
+            <Check className="h-3 w-3" />
           )}
         </span>
-        <span className="shrink-0 text-faint">{toolGlyph(item.name)}</span>
-        <span className="shrink-0 text-[11px] text-ink/80">{label}</span>
+        <span className="shrink-0 text-[12px] text-muted">{label}</span>
         {target && (
-          <span className="min-w-0 truncate font-mono text-[11px] text-faint">{target}</span>
+          <span className="min-w-0 truncate font-mono text-[11.5px] text-muted/80">
+            {target}
+          </span>
         )}
         <ChevronRight
-          className={`ml-auto h-3 w-3 shrink-0 text-faint transition-transform ${
+          className={`ml-auto h-3 w-3 shrink-0 text-faint/70 opacity-0 transition group-hover:opacity-100 ${
             open ? "rotate-90" : ""
           }`}
         />
       </button>
 
       {item.diff && (
-        <div className="px-2 pb-2">
+        <div className="px-1 pb-1.5">
           <DiffBlock
             diff={item.diff}
             compact
@@ -239,14 +199,14 @@ function ToolItemView({
       )}
 
       {open && (
-        <div className="space-y-3 border-t border-line px-3 py-2.5">
+        <div className="mt-1 space-y-3 rounded-[14px] border border-line/70 bg-white/70 px-3 py-2.5 backdrop-blur-sm">
           <ToolArguments args={item.args} />
           {item.output && (
             <div>
               <div className="mb-1 text-[11px] font-medium uppercase tracking-[0.1em] text-faint">
                 Result
               </div>
-              <pre className="selectable max-h-56 overflow-auto whitespace-pre-wrap rounded-lg bg-surface-2 p-2 font-mono text-[11px] leading-relaxed text-faint">
+              <pre className="selectable max-h-56 overflow-auto whitespace-pre-wrap rounded-[10px] bg-white/80 p-2 font-mono text-[11px] leading-relaxed text-muted">
                 {item.output.length > 4000 ? `${item.output.slice(0, 4000)}…` : item.output}
               </pre>
             </div>
@@ -1028,7 +988,18 @@ export function ChatPane({
         </div>
       )}
 
-      <div className="rounded-[26px] bg-white/95 shadow-composer ring-1 ring-black/[0.04] transition focus-within:ring-accent/35">
+      <div className="relative rounded-[28px] bg-white/95 shadow-composer ring-1 ring-black/[0.04] transition focus-within:ring-accent/35">
+        <svg
+          viewBox="0 0 600 24"
+          preserveAspectRatio="none"
+          aria-hidden
+          className="pointer-events-none absolute -top-2 left-2 right-2 h-4 text-white/95"
+        >
+          <path
+            d="M0 24 C 24 6, 48 20, 82 10 C 112 2, 136 20, 172 12 C 210 4, 236 20, 274 11 C 312 2, 338 20, 376 11 C 414 2, 442 20, 480 12 C 512 5, 540 18, 566 12 C 582 8, 592 16, 600 24 Z"
+            fill="currentColor"
+          />
+        </svg>
         {attachments.length > 0 && (
           <div className="flex flex-wrap gap-1.5 px-3 pt-3">
             {attachments.map((file) => (
@@ -1287,17 +1258,19 @@ export function ChatPane({
       "Add a feature",
     ];
     return (
-      <div
-        ref={scrollRef}
-        onScroll={() => {
-          const element = scrollRef.current;
-          if (!element) return;
-          stick.current =
-            element.scrollHeight - element.scrollTop - element.clientHeight < 140;
-        }}
-        className="fm-sky thin-scroll min-h-0 flex-1 overflow-y-auto"
-      >
-        <div className="mx-auto flex min-h-full w-full max-w-[768px] flex-col items-center px-7 pb-10 pt-[50px]">
+      <div className="fm-sky relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <WinterScene />
+        <div
+          ref={scrollRef}
+          onScroll={() => {
+            const element = scrollRef.current;
+            if (!element) return;
+            stick.current =
+              element.scrollHeight - element.scrollTop - element.clientHeight < 140;
+          }}
+          className="thin-scroll relative z-10 min-h-0 flex-1 overflow-y-auto"
+        >
+          <div className="mx-auto flex min-h-full w-full max-w-[768px] flex-col items-center px-7 pb-10 pt-[50px]">
           <Logo className="h-8 w-8 text-accent" />
           <h1 className="mt-3 text-center text-[22px] font-[560] leading-[1.3] tracking-[-0.02em] text-ink">
             What can I help build?
@@ -1349,13 +1322,15 @@ export function ChatPane({
               ))}
             </div>
           </div>
+          </div>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="fm-sky flex min-h-0 flex-1 flex-col">
+    <div className="fm-sky relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <WinterScene />
       <div
         ref={scrollRef}
         onScroll={() => {
@@ -1364,7 +1339,7 @@ export function ChatPane({
           stick.current =
             element.scrollHeight - element.scrollTop - element.clientHeight < 140;
         }}
-        className="thin-scroll min-h-0 flex-1 overflow-y-auto"
+        className="thin-scroll relative z-10 min-h-0 flex-1 overflow-y-auto"
       >
         <div className="mx-auto w-full max-w-[768px] px-7 pb-4 pt-6">
           {runs.map((run) => (
@@ -1382,8 +1357,25 @@ export function ChatPane({
         </div>
       </div>
 
-      <div className="shrink-0 px-7 pb-4 pt-1">
-        <div className="mx-auto w-full max-w-[768px]">{composer}</div>
+      <div className="relative z-10 shrink-0 px-7 pb-1 pt-1">
+        <div className="mx-auto w-full max-w-[768px]">
+          {composer}
+          <div className="flex items-center justify-between px-3 pb-1 pt-2.5 text-[12px] text-faint">
+            <span className="flex items-center gap-1.5">
+              <FolderOpen className="h-3.5 w-3.5" />
+              <span className="max-w-[240px] truncate">{workspace?.name}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => onPlanChange(!plan)}
+              title="Toggle Plan mode"
+              className="flex items-center gap-1.5 transition hover:text-ink"
+            >
+              <Hand className="h-3.5 w-3.5" />
+              {plan ? "Plan: On" : "Plan: Off"}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );

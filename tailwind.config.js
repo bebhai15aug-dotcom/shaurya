@@ -4,7 +4,7 @@ export default {
   theme: {
     extend: {
       colors: {
-        shell: "#F2F0ED",
+        shell: "#E2E1E0",
         canvas: "#F7F6F4",
         workspace: "#F7F6F4",
         rail: "#ECE9E5",
@@ -22,9 +22,9 @@ export default {
         muted: "#6E6E73",
         faint: "#8A8A90",
         placeholder: "#A2A2A8",
-        accent: "#E8752D",
-        accentHover: "#F18745",
-        accentSoft: "#BE5B18",
+        accent: "#DE6F27",
+        accentHover: "#EA8039",
+        accentSoft: "#B4551A",
         onAccent: "#FFFFFF",
         danger: "#D14343",
         ok: "#E8752D",

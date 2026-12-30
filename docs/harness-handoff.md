@@ -528,6 +528,36 @@ the same Mac, 31 Dec):
 
 Version 0.12.0; 54 tests pass; tsc clean.
 
+## 0.13.0 — closer clone of FreeMilk (31 Dec)
+
+Second pass after comparing FreeMilk and Shaurya screenshots side by side:
+
+- Window shell is the darker warm gray (#E2E1E0); the sidebar is a rounded
+  card (#F1F0EF) with the juice glass and "Hello, <name>" (30px bold); the
+  rail is the orange pencil button plus two white capsules (chat, files,
+  overview, search; settings and license avatar), orange accent #DE6F27.
+- Sidebar lists every project (squircle laptop icon, bold name, chevron,
+  collapse) with its chats underneath: the active chat is a white pill with
+  an orange ring, a soft orange glow and a radial wash; the rest are plain
+  rows with time. Search, rename, pin, fork, archive and delete still work.
+- Chat: the `.fm-sky` gradient now carries `WinterScene` (hills, barn,
+  Christmas tree with lights, the cow with a red hat and scarf, grass) at
+  the bottom of the pane; user bubbles are white translucent cards; the
+  assistant text is gray; step rows are a spinner and a label, tool rows are
+  "✓ Ran `target`" with the details folding open; notices are soft white
+  pills and errors soft warm cards.
+- Composer: a white 28px card with the snowy ridge drawn along its top edge,
+  round + button, segmented Build/Plan pill, model pill with the Shaurya
+  mark, orange send/stop pill; below it the status line "📁 project" and
+  "Plan: Off".
+- Header: no Code/Chat pill any more (Build/Plan lives in the composer), plain
+  folder icon in the breadcrumb, round gray icon buttons.
+- Startup: the app reopens the last project and its newest chat (like a
+  desktop app picking up where it left off) instead of the Projects page.
+- Chat text colour for Markdown is gray (#5d6472).
+
+Version 0.13.0; 54 tests pass; tsc clean.
+
 ## Next steps
 
 1. In the app, on 0.10.0: ask a question that needs the web ("what changed in
