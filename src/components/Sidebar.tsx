@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Cloud,
   Flame,
+  FileText,
   FolderPlus,
   Gift,
   Globe,
@@ -21,11 +22,12 @@ import {
   Puzzle,
   RefreshCw,
   Search,
+  Settings,
   Smartphone,
   SquarePen,
   Trash2,
 } from "lucide-react";
-import type { AgentTab, Project, SessionSummary, WorkspaceInfo } from "../types";
+import type { AgentTab, Project, SessionSummary, TreeNode, WorkspaceInfo } from "../types";
 import type { ChatMeta } from "../lib/chatMeta";
 import { relativeTime } from "../lib/format";
 
@@ -42,7 +44,6 @@ interface SidebarProps {
   onNewChat: () => void;
   onOpenFolder: () => void;
   onOpenProject: (path: string) => void;
-  onOpenFiles: () => void;
   onOpenSettings: () => void;
   onRefreshSessions: () => void;
   onOpenSession: (id: string) => void;
@@ -51,6 +52,9 @@ interface SidebarProps {
   onPinChat: (id: string, pinned: boolean) => void;
   onArchiveChat: (id: string, archived: boolean) => void;
   onForkChat: (id: string) => void;
+  onOpenSetup: (tab: "skills" | "mcp" | "hooks") => void;
+  onOpenBrowser: () => void;
+  onOpenArtifact: (path: string) => void;
 }
 
 interface ChatRow {
@@ -261,7 +265,6 @@ export function Sidebar({
   onNewChat,
   onOpenFolder,
   onOpenProject,
-  onOpenFiles,
   onOpenSettings,
   onRefreshSessions,
   onOpenSession,
@@ -270,7 +273,12 @@ export function Sidebar({
   onPinChat,
   onArchiveChat,
   onForkChat,
+  onOpenSetup,
+  onOpenBrowser,
+  onOpenArtifact,
 }: SidebarProps) {
+  const [view, setView] = useState<"chats" | "integrations" | "artifacts">("chats");
+  const [moreOpen, setMoreOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
@@ -384,6 +392,23 @@ export function Sidebar({
     }
     return rows;
   }, [groups, chatMeta]);
+
+  const artifacts = useMemo(() => {
+    const out: { name: string; path: string }[] = [];
+    const walk = (nodes: TreeNode[]) => {
+      for (const node of nodes) {
+        if (node.is_dir && node.name === "shaurya-artifacts") {
+          for (const child of node.children ?? []) {
+            if (!child.is_dir) out.push({ name: child.name, path: child.path });
+          }
+        } else if (node.is_dir && node.children) {
+          walk(node.children);
+        }
+      }
+    };
+    walk(workspace?.tree ?? []);
+    return out;
+  }, [workspace]);
 
   const allThreads = groups.reduce((sum, group) => sum + group.threads.length, 0);
   const workingCount = openTabs.filter((tab) => tab.runningId).length;
@@ -529,24 +554,28 @@ export function Sidebar({
         </button>
         <div className="flex flex-col items-center gap-1 rounded-full bg-white px-1 py-2 shadow-float ring-1 ring-black/[0.04]">
           <RailButton
-            active
+            active={view === "chats"}
             label="Chats"
-            onClick={onNewChat}
+            onClick={() => setView("chats")}
             badge={workingCount > 0 ? workingCount : undefined}
           >
             <MessageCircle className="h-[19px] w-[19px]" />
           </RailButton>
-          <RailButton active={false} label="Files panel" onClick={onOpenFiles}>
+          <RailButton
+            active={view === "integrations"}
+            label="Integrations"
+            onClick={() => setView("integrations")}
+          >
             <Puzzle className="h-[19px] w-[19px]" />
           </RailButton>
-          <RailButton active={false} label="New project" onClick={onOpenFolder}>
+          <RailButton
+            active={view === "artifacts"}
+            label="Artifacts"
+            onClick={() => setView("artifacts")}
+          >
             <Box className="h-[19px] w-[19px]" />
           </RailButton>
-          <RailButton
-            active={false}
-            label="Search"
-            onClick={() => setSearchOpen((value) => !value)}
-          >
+          <RailButton active={false} label="Browser" onClick={onOpenBrowser}>
             <Globe className="h-[19px] w-[19px]" />
           </RailButton>
           <RailButton active={false} label="License" onClick={onOpenLicense}>
@@ -557,7 +586,7 @@ export function Sidebar({
           <RailButton
             active={false}
             label="Working turns"
-            onClick={onRefreshSessions}
+            onClick={() => setView("chats")}
             badge={workingCount > 0 ? workingCount : undefined}
           >
             <Flame className="h-[18px] w-[18px]" />
@@ -572,15 +601,56 @@ export function Sidebar({
             <Palette className="h-[18px] w-[18px]" />
           </RailButton>
         </div>
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          title="More"
-          aria-label="More"
-          className="focus-ring grid h-8 w-8 place-items-center rounded-full text-ink/60 transition hover:bg-white/70 hover:text-ink"
-        >
-          <MoreHorizontal className="h-4 w-4" />
-        </button>
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => setMoreOpen((value) => !value)}
+            title="More"
+            aria-label="More"
+            className="focus-ring grid h-8 w-8 place-items-center rounded-full text-ink/60 transition hover:bg-white/70 hover:text-ink"
+          >
+            <MoreHorizontal className="h-4 w-4" />
+          </button>
+          {moreOpen && (
+            <>
+              <div className="fixed inset-0 z-30" onClick={() => setMoreOpen(false)} />
+              <div className="slide-up absolute bottom-0 left-[calc(100%+10px)] z-40 w-[196px] rounded-[14px] border border-line bg-panel p-1 shadow-pop">
+                <MenuItem
+                  icon={<Settings className="h-3 w-3" />}
+                  label="Settings"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onOpenSettings();
+                  }}
+                />
+                <MenuItem
+                  icon={<Gift className="h-3 w-3" />}
+                  label="License"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onOpenLicense();
+                  }}
+                />
+                <MenuItem
+                  icon={<FolderPlus className="h-3 w-3" />}
+                  label="Open project"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onOpenFolder();
+                  }}
+                />
+                <MenuItem
+                  icon={<RefreshCw className="h-3 w-3" />}
+                  label="Refresh chats"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onRefreshSessions();
+                  }}
+                />
+              </div>
+            </>
+          )}
+        </div>
       </nav>
 
       <div className="flex w-[300px] shrink-0 flex-col rounded-[20px] bg-[#F1F0EF] shadow-[0_1px_3px_rgba(30,30,40,0.08)]">
@@ -592,7 +662,7 @@ export function Sidebar({
         </div>
 
         <div className="shrink-0 px-3 pb-1">
-          {searchOpen && (
+          {searchOpen && view === "chats" && (
             <div className="relative mb-1.5">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
               <input
@@ -614,6 +684,74 @@ export function Sidebar({
         </div>
 
         <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-3 pb-2">
+          {view === "integrations" && (
+            <div className="space-y-2 pt-1">
+              <h2 className="px-2 pb-0.5 text-[13px] font-semibold text-ink">Integrations</h2>
+              {[
+                {
+                  title: "Providers",
+                  body: "Models and API keys for this Mac.",
+                  action: "Open settings",
+                  run: onOpenSettings,
+                },
+                {
+                  title: "Skills",
+                  body: "SKILL.md folders added to this chat.",
+                  action: "Open skills",
+                  run: () => onOpenSetup("skills"),
+                },
+                {
+                  title: "MCP servers",
+                  body: "Tools from the mcp.json files.",
+                  action: "Open MCP",
+                  run: () => onOpenSetup("mcp"),
+                },
+                {
+                  title: "Hooks",
+                  body: "Scripts that run around tools and at turn end.",
+                  action: "Open hooks",
+                  run: () => onOpenSetup("hooks"),
+                },
+              ].map((row) => (
+                <div key={row.title} className="rounded-[16px] bg-white/75 p-3 shadow-float">
+                  <div className="text-[13px] font-semibold text-ink">{row.title}</div>
+                  <p className="mt-0.5 text-[12px] leading-relaxed text-muted">{row.body}</p>
+                  <button
+                    type="button"
+                    onClick={row.run}
+                    className="mt-2 h-7 rounded-full bg-accent px-3 text-[12px] font-medium text-white transition hover:bg-accentHover"
+                  >
+                    {row.action}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          {view === "artifacts" && (
+            <div className="pt-1">
+              <h2 className="px-2 pb-1 text-[13px] font-semibold text-ink">Artifacts</h2>
+              {artifacts.length === 0 ? (
+                <p className="px-2 py-3 text-[12px] leading-relaxed text-faint">
+                  No artifacts yet. Ask for a report or a page and it shows up here.
+                </p>
+              ) : (
+                artifacts.map((file) => (
+                  <button
+                    key={file.path}
+                    type="button"
+                    onClick={() => onOpenArtifact(file.path)}
+                    title={file.path}
+                    className="flex h-9 w-full items-center gap-2 rounded-full px-3 text-left text-[13px] text-ink transition hover:bg-white/70"
+                  >
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-muted" />
+                    <span className="min-w-0 flex-1 truncate">{file.name}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+          {view === "chats" && (
+            <>
           {visibleGroups.length === 0 && (
             <p className="px-2 py-3 text-[12px] leading-relaxed text-faint">
               {needle ? "No chats match." : "No projects yet. Add a folder to start."}
@@ -697,6 +835,8 @@ export function Sidebar({
                   </div>
                 ))}
             </div>
+          )}
+            </>
           )}
         </div>
 

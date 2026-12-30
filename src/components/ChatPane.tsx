@@ -16,11 +16,11 @@ import {
   Plus,
   Loader2,
   MessageSquare,
+  Pause,
   ScrollText,
   Send,
   Settings2,
   Sparkles,
-  Square,
   Target,
   Terminal,
   Undo2,
@@ -36,7 +36,7 @@ import type {
   SettingsView,
   WorkspaceInfo,
 } from "../types";
-import { SPECIALIST_LABEL, TOOL_LABEL, contextFill, formatTokens, toolTarget } from "../lib/format";
+import { TOOL_LABEL, contextFill, formatTokens, toolTarget } from "../lib/format";
 import { activeProvider, modelLabel, modelSeesImages, providerReady } from "../lib/providers";
 import { SLASH_COMMANDS, findSlashCommand } from "../lib/slash";
 import { DiffBlock } from "./DiffBlock";
@@ -90,23 +90,6 @@ interface Suggestion {
 }
 
 
-function StepRow({ item }: { item: Extract<ChatItem, { kind: "step" }> }) {
-  const label = SPECIALIST_LABEL[item.specialist] ?? item.specialist;
-  const finished = item.status === "finished";
-  return (
-    <div className="flex min-h-[30px] items-center gap-2 px-1 text-[13px] text-muted">
-      <span className="grid h-6 w-6 shrink-0 place-items-center">
-        {finished ? (
-          <Check className="h-3.5 w-3.5 text-muted/70" />
-        ) : (
-          <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
-        )}
-      </span>
-      <span className={finished ? "text-muted" : "font-medium text-ink/75"}>{label}</span>
-      {item.detail && <span className="truncate text-[12px] text-faint">· {item.detail}</span>}
-    </div>
-  );
-}
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -175,12 +158,15 @@ function ToolItemView({
             <Check className="h-3 w-3" />
           )}
         </span>
-        <span className="shrink-0 text-[12px] text-muted">{label}</span>
+        <span className="shrink-0 text-[12px] text-muted">
+          {item.pending ? "Running" : label}
+        </span>
         {target && (
           <span className="min-w-0 truncate font-mono text-[11.5px] text-muted/80">
             {target}
           </span>
         )}
+        {item.pending && <span className="shrink-0 text-[12px] text-muted">…</span>}
         <ChevronRight
           className={`ml-auto h-3 w-3 shrink-0 text-faint/70 opacity-0 transition group-hover:opacity-100 ${
             open ? "rotate-90" : ""
@@ -350,6 +336,7 @@ function QuestionCard({
 function ItemView({
   item,
   runId,
+  liveText,
   onOpenDiff,
   onOpenArtifact,
   onAnswerQuestion,
@@ -357,6 +344,7 @@ function ItemView({
 }: {
   item: ChatItem;
   runId: string;
+  liveText?: boolean;
   onOpenDiff: (diff: DiffInfo, runId: string) => void;
   onOpenArtifact: (path: string) => void;
   onAnswerQuestion: (
@@ -368,11 +356,17 @@ function ItemView({
 }) {
   switch (item.kind) {
     case "step":
-      return <StepRow item={item} />;
+      // The pipeline steps (Context Finder, Planner, Editor, Reviewer) are
+      // internal; FreeMilk shows one stream, not a step for each.
+      return null;
     case "text":
       if (!item.content.trim()) return null;
       return (
-        <div className="selectable py-0.5 text-[13px] leading-[1.72] text-body">
+        <div
+          className={`selectable py-0.5 text-[13.5px] leading-[1.72] ${
+            liveText ? "fm-stream" : ""
+          }`}
+        >
           <Markdown text={item.content} />
         </div>
       );
@@ -534,6 +528,8 @@ function ItemView({
 
 function RunView({
   run,
+  running,
+  elapsed,
   onUndo,
   onOpenDiff,
   onOpenArtifact,
@@ -541,6 +537,8 @@ function RunView({
   onApprovePlan,
 }: {
   run: Run;
+  running: boolean;
+  elapsed: string;
   onUndo: (run: Run) => void;
   onOpenDiff: (diff: DiffInfo, runId: string) => void;
   onOpenArtifact: (path: string) => void;
@@ -551,6 +549,10 @@ function RunView({
   ) => void;
   onApprovePlan: (runId: string, itemId: string) => void;
 }) {
+  let lastText = -1;
+  run.items.forEach((item, index) => {
+    if (item.kind === "text" && item.content.trim()) lastText = index;
+  });
   return (
     <div className="fade-up mb-8 space-y-2">
       <div className="flex justify-end">
@@ -559,11 +561,21 @@ function RunView({
         </div>
       </div>
 
-      {run.items.map((item) => (
+      {running && (
+        <div className="flex items-center gap-2 px-1 py-0.5 text-[13.5px] text-muted">
+          <span className="grid h-6 w-6 place-items-center rounded-full bg-white/85 shadow-float ring-1 ring-black/[0.04]">
+            <Logo className="h-3.5 w-3.5 text-ink/70" />
+          </span>
+          <span>Working for {elapsed}</span>
+        </div>
+      )}
+
+      {run.items.map((item, index) => (
         <ItemView
           key={item.id}
           item={item}
           runId={run.id}
+          liveText={running && index === lastText}
           onOpenDiff={onOpenDiff}
           onOpenArtifact={onOpenArtifact}
           onAnswerQuestion={onAnswerQuestion}
@@ -736,6 +748,21 @@ export function ChatPane({
   const scrollRef = useRef<HTMLDivElement>(null);
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const stick = useRef(true);
+  const [elapsed, setElapsed] = useState(0);
+
+  useEffect(() => {
+    if (!runningId) {
+      setElapsed(0);
+      return;
+    }
+    const started = Date.now();
+    setElapsed(0);
+    const timer = window.setInterval(() => {
+      setElapsed(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [runningId]);
+  const clock = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}`;
 
   useEffect(() => {
     const element = scrollRef.current;
@@ -1215,7 +1242,7 @@ export function ChatPane({
               title="Stop"
               className="focus-ring grid h-10 w-[56px] shrink-0 place-items-center rounded-full bg-accent text-white shadow-glow transition hover:bg-accentHover"
             >
-              <Square className="h-3 w-3 fill-current" />
+              <Pause className="h-3.5 w-3.5 fill-current" />
             </button>
           ) : (
             <button
@@ -1346,6 +1373,8 @@ export function ChatPane({
             <RunView
               key={run.id}
               run={run}
+              running={run.id === runningId}
+              elapsed={clock}
               onUndo={onUndo}
               onOpenDiff={onOpenDiff}
               onOpenArtifact={onOpenArtifact}

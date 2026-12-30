@@ -245,6 +245,23 @@ textarea {
   color: var(--muted);
 }
 
+/* The answer text while the model is still writing: a soft blur and a slow
+   pulse, the way FreeMilk shows a live reply. */
+.fm-stream {
+  filter: blur(0.45px);
+  animation: fmShimmer 1.9s ease-in-out infinite;
+}
+
+@keyframes fmShimmer {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.72;
+  }
+}
+
 .hide-scrollbar::-webkit-scrollbar {
   display: none;
 }

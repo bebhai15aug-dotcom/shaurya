@@ -2322,9 +2322,11 @@ export default function App() {
             onNewChat={newTab}
             onOpenFolder={() => void openFolder()}
             onOpenProject={(path) => void openProject(path)}
-            onOpenFiles={() => openPanel("files")}
             onOpenSettings={() => setShowSettings(true)}
             onRefreshSessions={() => void loadSessions()}
+            onOpenSetup={(tab) => setSetupTab(tab)}
+            onOpenBrowser={() => openPanel("browser")}
+            onOpenArtifact={(path) => void openFile(path)}
             onOpenSession={(id) => void openSession(id)}
             onDeleteSession={(id) => void deleteSession(id)}
             onRenameChat={renameChat}

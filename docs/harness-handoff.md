@@ -572,6 +572,27 @@ Version 0.13.0; 54 tests pass; tsc clean.
 
 Version 0.14.0; 54 tests pass; tsc clean.
 
+## 0.15.0 — the rail works and the chat behaves like FreeMilk's (31 Dec)
+
+- Left rail is real navigation now: chat icon = Chats (projects and their
+  threads), puzzle = Integrations view (Providers, Skills, MCP servers,
+  Hooks cards that open Settings or the skills/mcp/hooks windows), box =
+  Artifacts view (files under `shaurya-artifacts/` in the project, click to
+  open), globe = Browser tab in the right panel, cloud = License. Bottom
+  capsule: flame (working count, goes to Chats), gift = License, phone and
+  palette = Settings; the "⋯" button is a small menu (Settings, License,
+  Open project, Refresh chats).
+- Chat while a run is going, the FreeMilk way: a "Working for m:ss" line
+  with the Shaurya mark and a live timer replaces the pipeline step rows
+  (Context Finder / Planner / Editor / Reviewer are not shown any more);
+  the streaming text gets the soft blur + pulse (`.fm-stream`); tool rows
+  read "Running `target` …" while pending and "Ran `target`" after; the
+  composer shows the pause glyph on the orange button.
+- Tool verbs in `src/lib/format.ts` are short (Ran, Read, Edited, Wrote,
+  Searched, …) and cover the web and browser tools.
+
+Version 0.15.0; 54 tests pass; tsc clean.
+
 ## Next steps
 
 1. In the app, on 0.10.0: ask a question that needs the web ("what changed in
