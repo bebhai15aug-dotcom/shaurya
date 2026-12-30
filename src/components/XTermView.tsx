@@ -23,9 +23,9 @@ function decodeBase64(data: string): Uint8Array {
 const THEME = {
   background: "#ffffff",
   foreground: "#252725",
-  cursor: "#6da34d",
+  cursor: "#e8752d",
   cursorAccent: "#ffffff",
-  selectionBackground: "rgba(109, 163, 77, 0.2)",
+  selectionBackground: "rgba(232, 117, 45, 0.22)",
   black: "#252725",
   red: "#c03a3a",
   green: "#3f7a2e",

@@ -74,10 +74,8 @@ function RailButton({
       title={label}
       aria-label={label}
       aria-pressed={active}
-      className={`focus-ring grid h-9 w-9 place-items-center rounded-[10px] transition ${
-        active
-          ? "border border-lineStrong bg-raised text-ink"
-          : "border border-transparent text-muted hover:bg-raised hover:text-ink"
+      className={`focus-ring grid h-10 w-10 place-items-center rounded-full transition ${
+        active ? "bg-accent/10 text-accent" : "text-muted hover:bg-surface-2 hover:text-ink"
       }`}
     >
       {children}
@@ -245,20 +243,22 @@ export function Sidebar({
 
   return (
     <aside className="flex min-h-0 shrink-0">
-      <nav className="flex w-[52px] shrink-0 flex-col items-center gap-1.5 bg-shell px-2 py-1.5">
-        <RailButton active label="Chats" onClick={() => undefined}>
-          <Logo className="h-[18px] w-[18px] text-accent" />
-        </RailButton>
-        <RailButton active={false} label="Files panel" onClick={onOpenFiles}>
-          <FolderOpen className="h-[18px] w-[18px]" />
-        </RailButton>
-        <RailButton active={false} label="New project" onClick={onOpenFolder}>
-          <FolderPlus className="h-[18px] w-[18px]" />
-        </RailButton>
-        <RailButton active={false} label="Search" onClick={() => setSearchOpen(true)}>
-          <MessageSquare className="h-[18px] w-[18px]" />
-        </RailButton>
-        <div className="mt-auto flex flex-col items-center gap-1 pb-1">
+      <nav className="flex w-[60px] shrink-0 flex-col items-center gap-1.5 bg-shell px-2 py-2">
+        <div className="flex flex-col items-center gap-1 rounded-full bg-white px-1.5 py-2 shadow-float ring-1 ring-black/[0.04]">
+          <RailButton active label="Chats" onClick={() => undefined}>
+            <Logo className="h-[18px] w-[18px] text-accent" />
+          </RailButton>
+          <RailButton active={false} label="Files panel" onClick={onOpenFiles}>
+            <FolderOpen className="h-[18px] w-[18px]" />
+          </RailButton>
+          <RailButton active={false} label="New project" onClick={onOpenFolder}>
+            <FolderPlus className="h-[18px] w-[18px]" />
+          </RailButton>
+          <RailButton active={false} label="Search" onClick={() => setSearchOpen(true)}>
+            <MessageSquare className="h-[18px] w-[18px]" />
+          </RailButton>
+        </div>
+        <div className="mt-auto flex flex-col items-center gap-1 rounded-full bg-white px-1.5 py-2 shadow-float ring-1 ring-black/[0.04]">
           <RailButton active={false} label="Settings" onClick={onOpenSettings}>
             <Settings className="h-[18px] w-[18px]" />
           </RailButton>
@@ -267,14 +267,14 @@ export function Sidebar({
             onClick={onOpenLicense}
             title="License details"
             aria-label="License details"
-            className="focus-ring grid h-8 w-8 place-items-center rounded-full bg-accent text-[12px] font-semibold text-white shadow-card transition hover:bg-accentHover"
+            className="focus-ring grid h-9 w-9 place-items-center rounded-full bg-accent text-[12px] font-semibold text-white shadow-glow transition hover:bg-accentHover"
           >
             {(clientName.trim() || "S").slice(0, 1).toUpperCase()}
           </button>
         </div>
       </nav>
 
-      <div className="flex w-[256px] shrink-0 flex-col rounded-l-[14px] border border-r-0 border-line bg-workspace">
+      <div className="flex w-[262px] shrink-0 flex-col bg-shell">
         <div className="shrink-0 px-2 pb-1 pt-2">
           <ActionRow icon={<SquarePen className="h-[15px] w-[15px]" />} label="New chat" onClick={onNewChat} />
           <ActionRow icon={<FolderPlus className="h-[15px] w-[15px]" />} label="New project" onClick={onOpenFolder} />
@@ -323,9 +323,11 @@ export function Sidebar({
                     type="button"
                     onClick={() => onOpenProject(project.path)}
                     title={project.path}
-                    className="flex h-8 w-full items-center gap-2 rounded-[7px] px-2 text-left text-[13px] text-ink transition hover:bg-raised"
+                    className="flex h-11 w-full items-center gap-2.5 rounded-[12px] px-2 text-left text-[13px] font-semibold text-ink transition hover:bg-raised"
                   >
-                    <FolderOpen className="h-3.5 w-3.5 shrink-0 text-muted" />
+                    <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[10px] bg-raised text-muted">
+                      <FolderOpen className="h-4 w-4" />
+                    </span>
                     <span className="truncate">{project.name}</span>
                     <span className="ml-auto shrink-0 text-[11px] text-faint">
                       {relativeTime(project.opened_at)}
@@ -335,8 +337,11 @@ export function Sidebar({
             </div>
           ) : (
             <>
-              <div className="group flex items-center gap-2 px-2 pb-1 pt-2">
-                <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-muted">
+              <div className="group flex items-center gap-2 px-2 pb-2 pt-2">
+                <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[10px] bg-raised text-muted">
+                  <FolderOpen className="h-4 w-4" />
+                </span>
+                <span className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink">
                   {workspace.name}
                 </span>
                 {needle && (
@@ -366,8 +371,10 @@ export function Sidebar({
                 return (
                   <div
                     key={row.id}
-                    className={`group relative flex h-8 items-center rounded-[7px] pr-1 transition ${
-                      active ? "bg-selected" : "hover:bg-raised"
+                    className={`group relative flex h-9 items-center rounded-full pr-2 transition ${
+                      active
+                        ? "bg-white shadow-glow ring-1 ring-accent/70"
+                        : "hover:bg-raised"
                     }`}
                   >
                     {isRenaming ? (
@@ -388,7 +395,7 @@ export function Sidebar({
                       <button
                         type="button"
                         onClick={() => onOpenSession(row.id)}
-                        className="flex min-w-0 flex-1 items-center gap-1.5 px-2 text-left text-[13px] text-ink"
+                        className="flex min-w-0 flex-1 items-center gap-1.5 px-3.5 text-left text-[13px] text-ink"
                         title={row.title}
                       >
                         {row.pinned && <Pin className="h-3 w-3 shrink-0 text-faint" />}

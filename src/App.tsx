@@ -2288,7 +2288,7 @@ export default function App() {
           />
         )}
 
-        <main className={`relative flex min-w-0 flex-1 flex-col overflow-hidden border border-line bg-workspace ${sidebarOpen ? "rounded-r-[14px] border-l-0" : "rounded-[14px]"}`}>
+        <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-[18px] border border-line bg-workspace shadow-float">
           {workspace ? (
             <>
               <div className="flex min-h-0 flex-1 flex-col">

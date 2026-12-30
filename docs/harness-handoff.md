@@ -502,6 +502,32 @@ pushed.
 
 Version 0.11.0; 54 tests pass; tsc clean.
 
+## 0.12.0 — the FreeMilk look (31 Dec)
+
+The window was restyled after FreeMilk's design (screenshots of both apps on
+the same Mac, 31 Dec):
+
+- Palette: warm light-gray shell (#F2F0ED), white cards, near-black ink
+  (#1D1D1F), orange accent (#E8752D, hover #F18745) replacing the green;
+  system font first (SF on macOS). tailwind.config.js and the :root tokens
+  in src/index.css are the one place this lives.
+- Chat: `.fm-sky` — pale blue window with white snow dots and a white
+  horizon (index.css), used by the empty state and the run view. User
+  bubbles are white translucent rounded cards, not dark. Errors and notices
+  are soft warm cards.
+- Composer: one large white rounded card (26px), "Follow up..." placeholder,
+  round white + button, Build/Plan segmented pill, model pill with icon
+  (semibold), orange round send/stop pill.
+- Sidebar: the rail icons sit in white round capsules (orange active), the
+  sidebar panel is the shell colour, projects get squircle icons and bold
+  names, the active chat is a white pill with an orange ring and glow.
+- Header: breadcrumb "project › thread" with a folder squircle, Code/Chat
+  segmented pill in a white capsule, round icon buttons on the right.
+- Hard-coded greens in XTermView, SettingsModal, editorTheme and index.css
+  moved to the orange accent.
+
+Version 0.12.0; 54 tests pass; tsc clean.
+
 ## Next steps
 
 1. In the app, on 0.10.0: ask a question that needs the web ("what changed in

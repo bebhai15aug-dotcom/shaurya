@@ -85,8 +85,10 @@ function IconButton({
       aria-label={label}
       aria-pressed={active}
       title={label}
-      className={`focus-ring no-drag grid h-8 w-8 place-items-center rounded-lg transition ${
-        active ? "bg-raised text-ink" : "text-muted hover:bg-raised hover:text-ink"
+      className={`focus-ring no-drag grid h-9 w-9 place-items-center rounded-full transition ${
+        active
+          ? "bg-white text-ink shadow-float ring-1 ring-black/[0.04]"
+          : "text-muted hover:bg-white/70 hover:text-ink"
       }`}
     >
       {children}
@@ -139,7 +141,7 @@ export function Header({
   return (
     <header
       onMouseDown={beginWindowDrag}
-      className={`relative z-30 flex h-11 shrink-0 items-center bg-shell pr-3.5 transition-[padding] ${
+      className={`relative z-30 flex h-12 shrink-0 items-center bg-shell pr-3.5 transition-[padding] ${
         sidebarOpen ? "pl-[52px]" : "pl-[88px]"
       }`}
     >
@@ -153,13 +155,13 @@ export function Header({
           onClick={onToggleSidebar}
           aria-label={sidebarOpen ? "Collapse left sidebar" : "Expand left sidebar"}
           title={sidebarOpen ? "Collapse left sidebar" : "Expand left sidebar"}
-          className="focus-ring grid h-8 w-8 place-items-center rounded-lg text-muted transition hover:bg-raised hover:text-ink"
+          className="focus-ring grid h-9 w-9 place-items-center rounded-full text-muted transition hover:bg-white/70 hover:text-ink"
         >
           <PanelLeft className="h-4 w-4" />
         </button>
 
         <div
-          className="flex h-8 shrink-0 items-center gap-0.5 rounded-lg bg-raised p-1"
+          className="flex h-8 shrink-0 items-center gap-0.5 rounded-full bg-white/80 p-1 shadow-float ring-1 ring-black/[0.04]"
           role="group"
           aria-label="Mode"
         >
@@ -167,8 +169,8 @@ export function Header({
             type="button"
             onClick={() => onPlanChange(false)}
             aria-pressed={!plan}
-            className={`focus-ring h-6 rounded-[5px] px-2.5 text-[12px] font-medium transition ${
-              !plan ? "bg-accent text-white" : "text-muted hover:text-ink"
+            className={`focus-ring h-6 rounded-full px-3 text-[12px] font-medium transition ${
+              !plan ? "bg-accent text-white shadow-glow" : "text-muted hover:text-ink"
             }`}
           >
             Code
@@ -178,8 +180,8 @@ export function Header({
             onClick={() => onPlanChange(true)}
             aria-pressed={plan}
             title="Chat in read-only Plan mode"
-            className={`focus-ring h-6 rounded-[5px] px-2.5 text-[12px] font-medium transition ${
-              plan ? "bg-accent text-white" : "text-muted hover:text-ink"
+            className={`focus-ring h-6 rounded-full px-3 text-[12px] font-medium transition ${
+              plan ? "bg-accent text-white shadow-glow" : "text-muted hover:text-ink"
             }`}
           >
             Chat
@@ -193,9 +195,18 @@ export function Header({
             type="button"
             onClick={() => setMenuOpen((value) => !value)}
             title={projectPath ? `Project: ${projectPath}` : "Open a project"}
-            className="focus-ring flex h-8 max-w-[320px] items-center gap-1.5 rounded-lg px-2 text-[14px] font-medium text-ink transition hover:bg-raised"
+            className="focus-ring flex h-9 max-w-[560px] items-center gap-1.5 rounded-full px-2 text-[14px] text-ink transition hover:bg-white/70"
           >
-            <span className="truncate">{title}</span>
+            <span className="grid h-6 w-6 shrink-0 place-items-center rounded-[7px] bg-white text-muted shadow-float ring-1 ring-black/[0.04]">
+              <FolderOpen className="h-3.5 w-3.5" />
+            </span>
+            {workspaceName && (
+              <>
+                <span className="shrink-0 text-[13px] text-muted">{workspaceName}</span>
+                <span className="shrink-0 text-[13px] text-faint">›</span>
+              </>
+            )}
+            <span className="truncate font-medium">{title}</span>
             <ChevronDown className="h-3 w-3 shrink-0 text-muted" />
           </button>
 

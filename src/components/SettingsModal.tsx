@@ -972,7 +972,7 @@ export function SettingsModal({
               }))
             }
             className="h-1 flex-1 cursor-pointer"
-            style={{ accentColor: "#6da34d" }}
+            style={{ accentColor: "#e8752d" }}
           />
           <span className="w-9 text-right font-mono text-[12px] text-ink">
             {draft.temperature.toFixed(1)}

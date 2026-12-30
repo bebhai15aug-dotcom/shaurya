@@ -528,8 +528,8 @@ function ItemView({
       );
     case "notice":
       return (
-        <div className="flex items-start gap-2 rounded-lg border border-accent/15 bg-accent/[0.045] px-2.5 py-1.5 text-[11px] leading-relaxed text-accentSoft/90">
-          <Sparkles className="mt-0.5 h-3 w-3 shrink-0" />
+        <div className="flex items-start gap-2 rounded-[14px] bg-white/70 px-3 py-1.5 text-[11px] leading-relaxed text-muted shadow-float backdrop-blur-sm">
+          <Sparkles className="mt-0.5 h-3 w-3 shrink-0 text-accent" />
           {item.text}
         </div>
       );
@@ -594,7 +594,7 @@ function RunView({
   return (
     <div className="fade-up mb-8 space-y-2">
       <div className="flex justify-end">
-        <div className="max-w-[560px] whitespace-pre-wrap rounded-[10px] bg-[#252725] px-4 py-3 text-[14px] leading-[1.6] text-white shadow-card">
+        <div className="max-w-[560px] whitespace-pre-wrap rounded-[18px] bg-white/85 px-4 py-2.5 text-[15px] leading-[1.55] text-ink shadow-float">
           {run.prompt}
         </div>
       </div>
@@ -612,7 +612,7 @@ function RunView({
       ))}
 
       {run.error && (
-        <div className="selectable rounded-[10px] border border-danger/25 bg-danger/[0.06] px-3.5 py-2.5 text-[12px] leading-relaxed text-danger">
+        <div className="selectable rounded-[16px] border border-[#F1C9C0] bg-[#FDF4F1] px-4 py-2.5 text-[12px] leading-relaxed text-[#A2402F]">
           {run.error}
         </div>
       )}
@@ -1028,7 +1028,7 @@ export function ChatPane({
         </div>
       )}
 
-      <div className="rounded-[14px] border border-line bg-panel shadow-composer transition focus-within:border-lineStrong">
+      <div className="rounded-[26px] bg-white/95 shadow-composer ring-1 ring-black/[0.04] transition focus-within:ring-accent/35">
         {attachments.length > 0 && (
           <div className="flex flex-wrap gap-1.5 px-3 pt-3">
             {attachments.map((file) => (
@@ -1159,30 +1159,30 @@ export function ChatPane({
                 ? "Open a project folder to begin"
                 : plan
                   ? "Describe the task to plan…"
-                  : "Ask Shaurya… Use / for commands"
+                  : "Follow up..."
           }
-          className="max-h-[190px] min-h-[54px] w-full resize-none bg-transparent px-4 pb-1 pt-3.5 text-[14px] leading-[1.6] text-ink outline-none placeholder:text-placeholder"
+          className="max-h-[190px] min-h-[62px] w-full resize-none bg-transparent px-5 pb-1 pt-4 text-[15px] leading-[1.55] text-ink outline-none placeholder:text-placeholder"
           spellCheck={false}
         />
 
-        <div className="flex items-center gap-2 px-3 pb-2.5 pt-1">
+        <div className="flex items-center gap-1.5 px-3.5 pb-3 pt-1">
           <button
             type="button"
             onClick={onAttach}
             title="Attach files (up to 9, 25 MB each)"
-            className="focus-ring grid h-7 w-7 shrink-0 place-items-center rounded-lg text-muted transition hover:bg-raised hover:text-ink"
+            className="focus-ring grid h-10 w-10 shrink-0 place-items-center rounded-full bg-white text-ink shadow-float ring-1 ring-black/[0.05] transition hover:bg-surface-2"
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-[18px] w-[18px]" />
           </button>
 
-          <div className="flex h-8 shrink-0 items-center gap-0.5 rounded-lg bg-raised p-1">
+          <div className="flex h-8 shrink-0 items-center gap-0.5 rounded-full bg-surface-2 p-0.5">
             <button
               type="button"
               onClick={() => onPlanChange(false)}
               aria-pressed={!plan}
               title="Build: change files"
-              className={`focus-ring h-6 rounded-[5px] px-2.5 text-[12px] font-medium transition ${
-                plan ? "text-muted hover:text-ink" : "bg-accent text-white"
+              className={`focus-ring h-7 rounded-full px-3 text-[12px] font-medium transition ${
+                plan ? "text-muted hover:text-ink" : "bg-white text-ink shadow-float"
               }`}
             >
               Build
@@ -1192,8 +1192,8 @@ export function ChatPane({
               onClick={() => onPlanChange(true)}
               aria-pressed={plan}
               title="Plan: read-only, no file changes"
-              className={`focus-ring h-6 rounded-[5px] px-2.5 text-[12px] font-medium transition ${
-                plan ? "bg-accent text-white" : "text-muted hover:text-ink"
+              className={`focus-ring h-7 rounded-full px-3 text-[12px] font-medium transition ${
+                plan ? "bg-white text-ink shadow-float" : "text-muted hover:text-ink"
               }`}
             >
               Plan
@@ -1204,10 +1204,11 @@ export function ChatPane({
             <button
               type="button"
               onClick={() => setModelOpen((current) => !current)}
-              className="focus-ring flex h-7 max-w-[260px] items-center gap-1 rounded-lg px-2 text-[12px] text-muted transition hover:bg-raised hover:text-ink"
+              className="focus-ring flex h-8 max-w-[300px] items-center gap-1.5 rounded-full px-2.5 text-[13px] font-semibold text-ink transition hover:bg-surface-2"
               title="Switch model"
             >
-              <span className="max-w-[210px] truncate">
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-muted" />
+              <span className="max-w-[220px] truncate">
                 {provider ? modelLabel(provider) : "Select model"}
               </span>
               <ChevronDown className="h-3 w-3 shrink-0 text-faint" />
@@ -1241,7 +1242,7 @@ export function ChatPane({
               type="button"
               onClick={onCancel}
               title="Stop"
-              className="focus-ring grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-accent text-white transition hover:bg-accentHover"
+              className="focus-ring grid h-10 w-[56px] shrink-0 place-items-center rounded-full bg-accent text-white shadow-glow transition hover:bg-accentHover"
             >
               <Square className="h-3 w-3 fill-current" />
             </button>
@@ -1250,10 +1251,10 @@ export function ChatPane({
               type="button"
               onClick={() => void submit(value)}
               disabled={!value.trim()}
-              className="focus-ring grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-accent text-white transition hover:bg-accentHover disabled:cursor-default disabled:bg-raised disabled:text-faint"
+              className="focus-ring grid h-10 w-[56px] shrink-0 place-items-center rounded-full bg-accent text-white shadow-glow transition hover:bg-accentHover disabled:bg-accent/30 disabled:text-white/80 disabled:shadow-none"
               title="Send"
             >
-              <ArrowUp className="h-4 w-4" />
+              <ArrowUp className="h-[18px] w-[18px]" />
             </button>
           )}
         </div>
@@ -1294,7 +1295,7 @@ export function ChatPane({
           stick.current =
             element.scrollHeight - element.scrollTop - element.clientHeight < 140;
         }}
-        className="thin-scroll min-h-0 flex-1 overflow-y-auto"
+        className="fm-sky thin-scroll min-h-0 flex-1 overflow-y-auto"
       >
         <div className="mx-auto flex min-h-full w-full max-w-[768px] flex-col items-center px-7 pb-10 pt-[50px]">
           <Logo className="h-8 w-8 text-accent" />
@@ -1306,7 +1307,7 @@ export function ChatPane({
             type="button"
             onClick={onOpenFolder}
             title={workspace?.path ?? "Open a project folder"}
-            className="focus-ring mt-4 flex h-8 items-center gap-1.5 rounded-lg border border-line bg-panel px-3 text-[13px] font-medium text-ink shadow-card transition hover:border-lineStrong"
+            className="focus-ring mt-4 flex h-9 items-center gap-1.5 rounded-full bg-white/85 px-4 text-[13px] font-medium text-ink shadow-float backdrop-blur-sm transition hover:bg-white"
           >
             <FolderOpen className="h-3.5 w-3.5 text-muted" />
             {workspace?.name ?? "New project"}
@@ -1319,7 +1320,7 @@ export function ChatPane({
             {tips.map((tip) => (
               <div
                 key={tip.title}
-                className="min-h-[108px] rounded-[10px] border border-line bg-panel p-3.5 text-left shadow-card"
+                className="min-h-[108px] rounded-[18px] bg-white/70 p-3.5 text-left shadow-float backdrop-blur-sm"
               >
                 <div className="text-[13px] font-[560] text-ink">{tip.title}</div>
                 <p className="mt-1 text-[12px] leading-[1.5] text-muted">{tip.body}</p>
@@ -1338,7 +1339,7 @@ export function ChatPane({
                   key={prompt}
                   type="button"
                   onClick={() => void submit(prompt)}
-                  className="focus-ring rounded-[10px] border border-line bg-panel p-2.5 text-left shadow-card transition hover:border-lineStrong"
+                  className="focus-ring rounded-[18px] bg-white/70 p-2.5 text-left shadow-float backdrop-blur-sm transition hover:bg-white"
                 >
                   <span className="grid h-[56px] place-items-center rounded-[7px] bg-surface-2 text-muted">
                     <Sparkles className="h-4 w-4" />
@@ -1354,7 +1355,7 @@ export function ChatPane({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="fm-sky flex min-h-0 flex-1 flex-col">
       <div
         ref={scrollRef}
         onScroll={() => {

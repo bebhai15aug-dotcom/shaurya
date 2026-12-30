@@ -25,13 +25,13 @@ const lightTheme = EditorView.theme(
       fontSize: "12px",
     },
     ".cm-content": {
-      caretColor: "#6da34d",
+      caretColor: "#e8752d",
     },
     ".cm-cursor, .cm-dropCursor": {
-      borderLeftColor: "#6da34d",
+      borderLeftColor: "#e8752d",
     },
     "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": {
-      backgroundColor: "rgba(109, 163, 77, 0.2)",
+      backgroundColor: "rgba(232, 117, 45, 0.2)",
     },
     ".cm-gutters": {
       backgroundColor: "#ffffff",
