@@ -20,6 +20,7 @@ import {
   Pencil,
   ScrollText,
   Search,
+  Send,
   Settings2,
   Sparkles,
   Square,
@@ -72,6 +73,7 @@ interface ChatPaneProps {
   onSend: (prompt: string) => Promise<void>;
   onQueue: (prompt: string) => void;
   onSendNow: (prompt: string) => void;
+  onSendQueued: (id: string) => void;
   onRemoveQueued: (id: string) => void;
   onMoveQueued: (id: string, direction: -1 | 1) => void;
   onResumeQueue: () => void;
@@ -750,6 +752,7 @@ export function ChatPane({
   onSend,
   onQueue,
   onSendNow,
+  onSendQueued,
   onRemoveQueued,
   onMoveQueued,
   onResumeQueue,
@@ -983,6 +986,19 @@ export function ChatPane({
               </span>
               <button
                 type="button"
+                onClick={() => onSendQueued(item.id)}
+                title={
+                  running
+                    ? "Send now: stop this turn and send this message next"
+                    : "Send now"
+                }
+                aria-label="Send this message now"
+                className="focus-ring grid h-5 w-5 place-items-center rounded-md text-faint transition hover:bg-raised hover:text-accentSoft"
+              >
+                <Send className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
                 onClick={() => onMoveQueued(item.id, -1)}
                 disabled={index === 0}
                 title="Move up"
@@ -1138,7 +1154,7 @@ export function ChatPane({
           }}
           placeholder={
             running
-              ? "Type a message — added to the queue"
+              ? "Type a message — added to the queue · ⌘↵ sends now"
               : !workspace
                 ? "Open a project folder to begin"
                 : plan

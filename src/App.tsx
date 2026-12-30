@@ -779,21 +779,23 @@ export default function App() {
         case "provider_notice": {
           const reason =
             event.reason.length > 240 ? `${event.reason.slice(0, 240)}…` : event.reason;
+          const text =
+            event.from === event.to
+              ? `${event.to}: ${reason}`
+              : `Switched from ${event.from} to ${event.to}: ${reason}`;
           setTabs((previous) =>
-            updateRun(previous, threadId, event.run_id, "", "", (run) => ({
-              ...run,
-              items: [
-                ...run.items,
-                {
-                  kind: "notice",
-                  id: makeId("notice"),
-                  text:
-                    event.from === event.to
-                      ? `${event.to}: ${reason}`
-                      : `Switched from ${event.from} to ${event.to}: ${reason}`,
-                },
-              ],
-            })),
+            updateRun(previous, threadId, event.run_id, "", "", (run) => {
+              // One notice per switch: when the same provider keeps failing
+              // on every step, the chat shows it once, not twenty times.
+              const lastNotice = [...run.items].reverse().find((item) => item.kind === "notice");
+              if (lastNotice && lastNotice.kind === "notice" && lastNotice.text === text) {
+                return run;
+              }
+              return {
+                ...run,
+                items: [...run.items, { kind: "notice", id: makeId("notice"), text }],
+              };
+            }),
           );
           return;
         }
@@ -1853,6 +1855,27 @@ export default function App() {
     setQueuePaused((previous) => ({ ...previous, [id]: false }));
   }, []);
 
+  /// Push one queued message through now: it moves to the front of the queue
+  /// and the running turn is stopped, so the queue starts it straight away.
+  const pushQueued = useCallback(
+    (itemId: string) => {
+      const id = activeTabIdRef.current;
+      if (!id) return;
+      setQueuePaused((previous) => ({ ...previous, [id]: false }));
+      setQueues((previous) => {
+        const list = previous[id] ?? [];
+        const item = list.find((entry) => entry.id === itemId);
+        if (!item) return previous;
+        return {
+          ...previous,
+          [id]: [item, ...list.filter((entry) => entry.id !== itemId)],
+        };
+      });
+      void cancelRun();
+    },
+    [cancelRun],
+  );
+
   const stopRun = useCallback(() => {
     const id = activeTabIdRef.current;
     if (id) setQueuePaused((previous) => ({ ...previous, [id]: true }));
@@ -2296,6 +2319,7 @@ export default function App() {
                   onSend={sendPrompt}
                   onQueue={queueMessage}
                   onSendNow={sendNow}
+                  onSendQueued={pushQueued}
                   onRemoveQueued={removeQueued}
                   onMoveQueued={moveQueued}
                   onResumeQueue={resumeQueue}

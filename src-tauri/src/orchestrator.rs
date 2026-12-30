@@ -1750,7 +1750,7 @@ fn asks_user_to_choose(text: &str) -> bool {
         return true;
     }
     let mut letters: Vec<char> = Vec::new();
-    if let Ok(regex) = regex::Regex::new(r"(?m)^\s*\*{0,2}\(?([A-D])\)\*{0,2}[\s:]") {
+    if let Ok(regex) = regex::Regex::new(r"(?m)^\s*(?:[-*+]\s+)?\*{0,2}\(?([A-D])\)\*{0,2}[\s:]") {
         for caps in regex.captures_iter(text) {
             if let Some(letter) = caps.get(1).and_then(|m| m.as_str().chars().next()) {
                 if !letters.contains(&letter) {
@@ -1774,7 +1774,7 @@ fn pick_recommended(text: &str) -> Option<String> {
             }
         }
     }
-    if let Ok(regex) = regex::Regex::new(r"(?m)^\s*\*{0,2}\(?([A-D])\)\*{0,2}[\s:]") {
+    if let Ok(regex) = regex::Regex::new(r"(?m)^\s*(?:[-*+]\s+)?\*{0,2}\(?([A-D])\)\*{0,2}[\s:]") {
         if let Some(caps) = regex.captures(text) {
             if let Some(letter) = caps.get(1) {
                 return Some(letter.as_str().to_string());
@@ -3009,6 +3009,12 @@ temperature for the ground and backdrop, and the misleading token name."
         assert!(!asks_user_to_choose("Built it and ran the tests. All green."));
         assert!(!asks_user_to_choose("A single option: A) the default."));
         assert!(asks_user_to_choose("Should I wire the contact form to a service?"));
+        // Menu options written as a markdown list ("- **A)** …").
+        assert!(asks_user_to_choose("Pick a scope:\n- **A)** Full\n- **B)** Partial\n- **C)** Later."));
+        assert_eq!(
+            pick_recommended("- **A)** Full\n- **B)** Partial\n- **C)** Later."),
+            Some("A".to_string())
+        );
         // The 0.9.2 miss: a question inside the last lines, then a closing
         // sentence, so the text does not end in "?".
         assert!(asks_user_to_choose(

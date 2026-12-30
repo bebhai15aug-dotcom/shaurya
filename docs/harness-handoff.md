@@ -480,6 +480,28 @@ Items 1 and 2 of the 0.10 block in `docs/to-100.md`.
 Version 0.10.0; 53 tests pass; tsc clean; the CI run on the `v0.10.0` tag
 passed.
 
+## 0.11.0 — queue push, provider cooldown, bullet menus (31 Dec)
+
+From the T.J. Potter session (`docs/tjpotter-session-report.md`): the first
+big build worked (266 tool calls, 164 diffs, review fix pass, git init), the
+two follow-ups died on provider caps, and a queued message could not be
+pushed.
+
+1. Queue "Send now": `pushQueued` in `App.tsx` moves the row to the front,
+   clears the pause and stops the running turn, so the queue effect starts it
+   straight away; `ChatPane.tsx` has a Send button on every queue row and the
+   running placeholder reads "added to the queue · ⌘↵ sends now".
+2. Provider cooldown in `LlmClient`: a provider that failed for good goes to
+   the back of the same-model candidates for a while (429 → 90 s, 5xx → 45 s,
+   unreachable → 30 s) instead of costing a request every step; a new turn
+   starts with a fresh client. `provider_notice` no longer repeats an
+   identical "Switched…" notice.
+3. Menu options written as markdown bullets (`- **A)** …`) are recognised by
+   `asks_user_to_choose` and `pick_recommended` (run 1 logged
+   `asked=false choice=-` on one).
+
+Version 0.11.0; 54 tests pass; tsc clean.
+
 ## Next steps
 
 1. In the app, on 0.10.0: ask a question that needs the web ("what changed in

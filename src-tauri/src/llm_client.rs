@@ -2,9 +2,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::config::Settings;
 use crate::model_catalog;
@@ -278,6 +279,10 @@ pub struct LlmClient {
     /// Prompt tokens of the most recent request: how big the context the
     /// model just read was.
     last_prompt_tokens: AtomicU64,
+    /// Providers that just failed: label -> the time to try the others
+    /// first until. A new client is made for every turn, so each turn starts
+    /// by trying the active provider again.
+    cooldowns: Mutex<HashMap<String, Instant>>,
 }
 
 impl LlmClient {
@@ -296,6 +301,7 @@ impl LlmClient {
             prompt_tokens: AtomicU64::new(0),
             completion_tokens: AtomicU64::new(0),
             last_prompt_tokens: AtomicU64::new(0),
+            cooldowns: Mutex::new(HashMap::new()),
         }
     }
 
@@ -317,6 +323,28 @@ impl LlmClient {
     /// model just read.
     pub fn last_prompt_tokens(&self) -> u64 {
         self.last_prompt_tokens.load(Ordering::SeqCst)
+    }
+
+    /// True while a provider that just failed should wait behind the others.
+    fn cooling_down(&self, label: &str) -> bool {
+        self.cooldowns
+            .lock()
+            .ok()
+            .and_then(|map| map.get(label).copied())
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false)
+    }
+
+    /// The provider failed for good after its own retries: try the other
+    /// providers first for a while, so the next step of the turn does not
+    /// spend a request and a "Switched…" notice on it again.
+    fn cool_down(&self, label: &str, seconds: u64) {
+        if let Ok(mut map) = self.cooldowns.lock() {
+            map.insert(
+                label.to_string(),
+                Instant::now() + Duration::from_secs(seconds),
+            );
+        }
     }
 
     fn record_usage(&self, usage: &Usage) {
@@ -1018,9 +1046,11 @@ impl LlmClient {
         }
 
         // Fail over only to a provider with the same model, so a retry never
-        // quietly changes the model in the middle of a chat.
+        // quietly changes the model in the middle of a chat. A provider that
+        // just failed goes to the back for a short while (the sort is
+        // stable, so the rest keep their order).
         let first_model = providers[0].model.clone();
-        let candidates: Vec<&Provider> = providers
+        let mut candidates: Vec<&Provider> = providers
             .iter()
             .enumerate()
             .filter(|(index, provider)| {
@@ -1028,6 +1058,7 @@ impl LlmClient {
             })
             .map(|(_, provider)| provider)
             .collect();
+        candidates.sort_by_key(|provider| self.cooling_down(&provider.label));
 
         let mut last_error = String::from("The model request failed.");
 
@@ -1084,6 +1115,12 @@ impl LlmClient {
                             tokio::time::sleep(Duration::from_millis(900 * attempts as u64)).await;
                             continue;
                         }
+                        if retryable {
+                            // 429 heals when a rate limit window passes; a
+                            // 5xx can recover sooner.
+                            let seconds = if status == 429 { 90 } else { 45 };
+                            self.cool_down(&provider.label, seconds);
+                        }
                         break;
                     }
                     Err(error) => {
@@ -1097,6 +1134,7 @@ impl LlmClient {
                             tokio::time::sleep(Duration::from_millis(900 * attempts as u64)).await;
                             continue;
                         }
+                        self.cool_down(&provider.label, 30);
                         break;
                     }
                 }
@@ -2541,6 +2579,18 @@ mod tests {
             "deepseek-v4.1-flash"
         ));
         assert!(!same_model("openai/gpt-4.1-mini", "deepseek-v4.1-flash"));
+    }
+
+    #[test]
+    fn a_failed_provider_waits_behind_the_others_for_a_while() {
+        let client = LlmClient::new(0.2, String::new());
+        assert!(!client.cooling_down("Free PI AI"));
+        client.cool_down("Free PI AI", 90);
+        assert!(client.cooling_down("Free PI AI"));
+        assert!(!client.cooling_down("SandBase AI"));
+        client.cool_down("Free PI AI", 0);
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(!client.cooling_down("Free PI AI"));
     }
 
     #[test]
